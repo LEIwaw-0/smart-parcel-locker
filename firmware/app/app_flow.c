@@ -17,6 +17,12 @@
 #include <stdio.h>
 #include <string.h>
 
+/*------------------------------------------------------
+ * State_Admin - 管理员页的事件处理（目前只有"返回"）
+ *
+ * 命中返回按钮就退出覆盖层、整屏重绘主菜单。页面内容由
+ * Menu_DrawAdmin() 画好，这里不重复画。
+ *------------------------------------------------------*/
 void State_Admin(uint8_t td_held, uint16_t lx, uint16_t ly)
 {
     if (Button_Scan(&s_btn_admin_back, td_held, lx, ly))
@@ -27,6 +33,18 @@ void State_Admin(uint8_t td_held, uint16_t lx, uint16_t ly)
     }
 }
 
+/*------------------------------------------------------
+ * State_Menu - 主界面的事件处理（整个触摸交互的枢纽）
+ *
+ * 三种情况，优先级从上到下：
+ *   1) 有覆盖层（对话面板 / 取件引导）：只处理面板按钮 + 返回键；
+ *      引导面板下的数字键注入语音/触摸共用的 6 位缓冲
+ *   2) 按住标题栏：画 3s 进度条，左半屏进投件、右半屏进管理员；
+ *      起点用 App_Ms() 记时间戳，所以进度不受事件节奏影响
+ *   3) 普通点击：只认"取件"大按钮
+ *
+ * 手指从取件按钮滑到标题栏时先清 s_pick_pressed，否则抬手会误触发取件。
+ *------------------------------------------------------*/
 void State_Menu(uint8_t td_held, uint16_t lx, uint16_t ly)
 {
     uint8_t i;
@@ -129,6 +147,14 @@ void State_Menu(uint8_t td_held, uint16_t lx, uint16_t ly)
     }
 }
 
+/*------------------------------------------------------
+ * State_DepositKeypad - 投件页：输手机号 -> 分配箱号 -> 开门
+ *
+ * Keypad_Scan() 三种结果：KP_CANCEL 回菜单、KP_DONE 走分配、其它只管刷新键盘。
+ * DONE 时把 6 位手机号交给 CodeBox_Deposit()（写 Flash 码表并生成取件码），
+ * 成功则 DoOpenBox(flow=1) + 说"门已开请投件" + 切到投件完成页；
+ * 返回 0 表示 4 个箱子全满，只显示"箱已满"。
+ *------------------------------------------------------*/
 void State_DepositKeypad(uint8_t td_held, uint16_t lx, uint16_t ly)
 {
     char buf[8];
@@ -177,6 +203,14 @@ void State_DepositKeypad(uint8_t td_held, uint16_t lx, uint16_t ly)
     }
 }
 
+/*------------------------------------------------------
+ * Kpad_AnnounceConfirm - 6 位输满后语音复述取件码并要求确认
+ *
+ * 读当前缓冲 -> 置 s_kpad_confirm（防止同一次输入重复播报）-> 拼 TTS：
+ * "您的取件码是 <逐位中文数字>，对吗" -> 播放 + 状态栏提示。
+ * cn_digit[] 是 GBK 中文数字表，必须逐位拼，TTS 才会一位一位念。
+ * tts[64] 在栈上（ui 任务栈预算）。
+ *------------------------------------------------------*/
 void Kpad_AnnounceConfirm(void)
 {
     char code[7];
@@ -194,6 +228,14 @@ void Kpad_AnnounceConfirm(void)
     printf("[KPAD] announce %s\r\n", code);
 }
 
+/*------------------------------------------------------
+ * Kpad_DoPickup - 用输入的 6 位码取件（键盘路径的落地动作）
+ *
+ * 先 CodeBox_PickupByCode()：查到就释放该码并返回箱号，查不到返回 0。
+ * 成功：填结果 -> DoOpenBox(flow=2) -> 状态栏 -> 说"门已开请取件"；
+ * 失败：s_res_msg="取件码无效" + 语音提示。
+ * 两条路径最后都切到取件完成页，让用户看到结果和门状态。
+ *------------------------------------------------------*/
 void Kpad_DoPickup(void)
 {
     char code[7];
@@ -225,6 +267,13 @@ void Kpad_DoPickup(void)
     PickupDone_Draw();
 }
 
+/*------------------------------------------------------
+ * State_PickupKeypad - 取件页：输 6 位码（触摸与语音注入同一个缓冲）
+ *
+ * KP_CANCEL 回菜单；KP_DONE 走 Kpad_DoPickup()；
+ * 其余情况：缓冲输满就自动播报确认（s_kpad_confirm 保证只播一次），
+ * 用户删位后清标志，再次输满会重新播报。
+ *------------------------------------------------------*/
 void State_PickupKeypad(uint8_t td_held, uint16_t lx, uint16_t ly)
 {
     char buf[8];
@@ -257,6 +306,13 @@ void State_PickupKeypad(uint8_t td_held, uint16_t lx, uint16_t ly)
     }
 }
 
+/*------------------------------------------------------
+ * State_DoneBack - 完成页的按钮处理（投件页/取件页共用）
+ *
+ * 取件成功页多一个"再取一件"：回到键盘但**不打断**正在进行的开门流程——
+ * 箱子会在门关闭或 30s 超时后由 door 任务收尾，Ui_DoorDone() 那时才释放码。
+ * 其余情况只处理"返回"，回主菜单并整屏重绘。
+ *------------------------------------------------------*/
 void State_DoneBack(uint8_t td_held, uint16_t lx, uint16_t ly)
 {
     /* On pickup success the screen offers "再取一件" which returns to the

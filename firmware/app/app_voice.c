@@ -42,6 +42,15 @@ static const chat_kw_t s_chat_table[] = {
 };
 #define CHAT_KW_COUNT  (sizeof(s_chat_table) / sizeof(s_chat_table[0]))
 
+/*------------------------------------------------------
+ * Voice_HandleCode - 语音读到的 6 位码：查表并开箱取件
+ *
+ * 先做 8s 去重（s_last_vcode / s_last_vtick）：TTS 自己的回声、STC11 重发、
+ * 用户连说两遍都会让同一个码在几秒内重复到达，没有这道闸门就会连开两次门。
+ * 然后先按"取件码"查，查不到再按"手机号"查（投件时记的是手机号）。
+ * 命中：填结果 -> DoOpenBox(flow=2) -> 说"门已开请取件" -> 切取件完成页；
+ * 未命中：语音提示无效 + 状态栏/提示行说明。
+ *------------------------------------------------------*/
 void Voice_HandleCode(const char *code6)
 {
     uint8_t box;
@@ -97,6 +106,12 @@ void Voice_HandleCode(const char *code6)
     printf("[VOICE] pickup code=%s box=%d OK\r\n", code6, box);
 }
 
+/*------------------------------------------------------
+ * Voice_ShowPartial - 把"已输到第几位"显示到界面上
+ *
+ * 主界面且无覆盖层时写底部提示行 "code:12____"；有引导面板时更新面板里
+ * 的那一行。只负责显示，不动 s_vpart / s_vplen。
+ *------------------------------------------------------*/
 static void Voice_ShowPartial(void)
 {
     char hint[24];
@@ -114,6 +129,13 @@ static void Voice_ShowPartial(void)
 
 }
 
+/*------------------------------------------------------
+ * Voice_HandleDigit - 语音说出的第 idx 位数字（idx = 0..5）
+ *
+ * 写进共享的 6 位缓冲 s_vpart（触摸与语音同一个），维护 s_vplen；
+ * 前 5 位各回读一遍数字（第 6 位不读——紧接着就是整码复述确认），
+ * 然后状态栏 + 引导面板更新进度。
+ *------------------------------------------------------*/
 void Voice_HandleDigit(uint8_t idx, uint8_t val)
 {
     char tts[20];
@@ -131,6 +153,11 @@ void Voice_HandleDigit(uint8_t idx, uint8_t val)
     Voice_ShowPartial();
 }
 
+/*------------------------------------------------------
+ * Voice_HandleUndo - 删掉最后一位（缓冲非空时）
+ *
+ * 缩减 s_vplen、清掉对应字符、语音"请说"、刷新进度显示。
+ *------------------------------------------------------*/
 void Voice_HandleUndo(void)
 {
     if (s_vplen > 0)
@@ -144,6 +171,13 @@ void Voice_HandleUndo(void)
     }
 }
 
+/*------------------------------------------------------
+ * Voice_HandlePending - 收到 6 位码，先复述并等用户说"对/错"
+ *
+ * 码写进 s_vpart（界面同步显示），拼 TTS"请输入取件码 <逐位中文数字>，"
+ * 再用状态栏提示"请确认对或错"。真正的开门要等 VS_CODE 事件，
+ * 期间 s_voice_pending 会挡住新的数字。tts[64]/hint[24] 在栈上。
+ *------------------------------------------------------*/
 void Voice_HandlePending(const char *code6)
 {
     char tts[64];
@@ -170,6 +204,11 @@ void Voice_HandlePending(const char *code6)
     printf("[KEYPAD] done %s\r\n", code6);
 }
 
+/*------------------------------------------------------
+ * Voice_HandleRetry - 用户说"错"：清空 6 位缓冲，让他重报
+ *
+ * 同时复位的还有进度显示与状态栏提示，语音只说一句"请说"。
+ *------------------------------------------------------*/
 void Voice_HandleRetry(void)
 {
     s_vplen = 0;
@@ -181,6 +220,13 @@ void Voice_HandleRetry(void)
     printf("[VOICE] retry\r\n");
 }
 
+/*------------------------------------------------------
+ * Voice_HandleWake - 唤醒词（"小樱"）：进入取件流程
+ *
+ * 退出对话模式、清空 6 位缓冲、状态栏提示"请输入"、语音只说一句短提示
+ * （完整说明留在屏幕上，TTS 不念长句，用户可以马上开始报数字）；
+ * 主界面时打开取件引导面板。
+ *------------------------------------------------------*/
 void Voice_HandleWake(void)
 {
     s_chat_mode = 0;
@@ -198,6 +244,12 @@ void Voice_HandleWake(void)
     printf("[VOICE] wake\r\n");
 }
 
+/*------------------------------------------------------
+ * Voice_HandleChatWake - 对话唤醒词（"小智"）：进入对话模式
+ *
+ * 置 s_chat_mode = 1 并记 s_chat_tick（25s 没有新输入会自动退出），
+ * 状态栏/语音提示后，主界面切到对话面板 + 关键词提示。
+ *------------------------------------------------------*/
 void Voice_HandleChatWake(void)
 {
     s_chat_mode = 1;
@@ -212,6 +264,15 @@ void Voice_HandleChatWake(void)
     printf("[VOICE] chat wake\r\n");
 }
 
+/*------------------------------------------------------
+ * Chat_HandleKeyword - 对话模式下的一个关键词（离线表 s_chat_table）
+ *
+ * 先按编码查表：0x4A（"取件"）是特殊项，直接跳取件键盘；其余关键词在
+ * "链路已连且没有正在等回复"时，发一行 "CHAT:<关键词>" 给服务器，
+ * 由服务器回 "AI:..." 再经 Chat_HandleResponse() 念出来。
+ * 链路没连上就退化成离线应答（表里写死的那几句），保证断网也能对话。
+ * tts[80]/sendbuf[32] 在栈上；s_chat_busy 防止连发多条抢链路。
+ *------------------------------------------------------*/
 void Chat_HandleKeyword(uint8_t code)
 {
     const char *text = 0;
@@ -257,6 +318,13 @@ void Chat_HandleKeyword(uint8_t code)
     }
 }
 
+/*------------------------------------------------------
+ * Chat_HandleResponse - 服务器回的 "AI:..." 一行，转成语音念出来
+ *
+ * 先清 s_chat_busy（这条回复已经落地，可以再发下一条），去掉 "AI:" 前缀，
+ * 套上 [v8][t5][m0] 参数交给 SYN6288。tts[160] 足够装下整句中文，
+ * 超长会被 strncat 按剩余空间截断（不会越界）。
+ *------------------------------------------------------*/
 void Chat_HandleResponse(const char *reply)
 {
     char tts[160];
@@ -273,6 +341,12 @@ void Chat_HandleResponse(const char *reply)
     StatusBar_Set(SRC_VOICE, 0, "\xB6\xD4\xBB\xB0\xC4\xA3\xCA\xBD \xCB\xB5\xD0\xA1\xD6\xC7\xCC\xE1\xCE\xCA");
 }
 
+/*------------------------------------------------------
+ * Voice_TouchDigit - 触摸引导面板上的数字键，走与语音相同的路径
+ *
+ * 只是把"点出来的数字"塞进同一套 6 位逻辑：满了（6 位）就直接触发
+ * Voice_HandleCode()，所以触摸与语音的行为完全一致，也同样受 8s 去重保护。
+ *------------------------------------------------------*/
 void Voice_TouchDigit(uint8_t val)
 {
     if (s_vplen >= 6) return;
@@ -284,6 +358,11 @@ void Voice_TouchDigit(uint8_t val)
     }
 }
 
+/*------------------------------------------------------
+ * Voice_TouchReset - 触摸"重输"键：清空 6 位缓冲并刷新显示
+ *
+ * 与语音的"错"不同，这里不播报，只更新面板与状态栏（触摸场景本来就安静）。
+ *------------------------------------------------------*/
 void Voice_TouchReset(void)
 {
     s_vplen = 0;
@@ -293,17 +372,20 @@ void Voice_TouchReset(void)
     StatusBar_Set(SRC_TOUCH, 0, "\xD2\xD1\xD6\xD8\xCA\xE4");
 }
 
-/******************************************************
-**  the voice task
-**
-**  A pure demux.  The LD3320 driver keeps one-shot flags; this task polls
-**  them every 5ms, echoes every raw line on USART1 for wiring checks and
-**  republishes each event as an EV_VOICE message.  Nothing is decided here:
-**  the UI task knows which screen is up and applies the event.
-**
-**  Only ONE of the action flags is consumed per iteration - that is the
-**  old superloop's if/else chain, kept bit-for-bit.
-******************************************************/
+/*------------------------------------------------------
+ * Voice_Task - LD3320 前端任务（优先级 4，5ms 自节拍）
+ *
+ * 纯粹的"解复用器"，不做任何业务决策：
+ *   a) 每收到一行原始数据就打一遍 [LD3320] ...（排线/固件自检靠它），
+ *      并把识别结果（而非心跳/自检行）转成 VS_RAW 投给 ui
+ *   b) 对话唤醒词 -> VS_CHAT_WAKE
+ *   c) 一次性动作（数字/撤销/待确认码/重输/整码/CMD）——每轮只消费一个，
+ *      保持老超循环那条 if/else 链的顺序，避免事件被冒领
+ *   d) 对话关键词 -> VS_CHAT
+ *
+ * 谁能响应、当前屏幕合不合适，全部交给 ui 任务判断；所以这里根本不读
+ * s_state，也就不会和界面逻辑耦合。
+ *------------------------------------------------------*/
 void Voice_Task(void *arg)
 {
     app_evt_t ev;

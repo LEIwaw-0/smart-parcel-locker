@@ -15,6 +15,20 @@
 /* one weather-fetch exchange is abandoned after this long */
 #define LINK_FETCH_TIMEOUT_MS   60000u
 
+/*------------------------------------------------------
+ * Link_Task - ESP8266 的唯一所有者任务（优先级 3，5ms 自节拍）
+ *
+ * 每轮固定五步，顺序有讲究：
+ *   1) ESP8266_Tick()         推进 AT/TCP 状态机
+ *   2) 发布 g_link_* 快照     其它任务只读这三个字节，绝不碰驱动
+ *   3) 上升沿发 HELLO         必须早于 q_link 里排队的业务行
+ *   4) 下行行 -> EV_CLOUD_LINE 投给 ui（每轮最多 4 行，防长包把别人饿死）
+ *   5) 上行只走一步：收尾天气抓取，或者发 q_link 里的一条
+ *                            ——同一个 5ms 片里绝不同时做两件事
+ *
+ * 天气抓取是"借链路"：结果（成功/失败）都投 q_clock；驱动卡住时用
+ * LINK_FETCH_TIMEOUT_MS 兜底上报失败，让 clock 任务能重排重试而不是干等。
+ *------------------------------------------------------*/
 void Link_Task(void *arg)
 {
     uint8_t  was_up      = 0;

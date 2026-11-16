@@ -42,20 +42,37 @@
 static uint8_t  s_vox_active = 0;
 static uint32_t s_vox_until  = 0;
 
+/*------------------------------------------------------
+ * Ui_HintStart - 让底部提示行在 ms 毫秒后自动恢复待机文案
+ *
+ * 只记一个截止时间 s_vox_until；真正的恢复动作在 Ui_Task 的循环里做，
+ * 所以这里不画、不阻塞。
+ *------------------------------------------------------*/
 static void Ui_HintStart(uint32_t ms)
 {
     s_vox_active = 1;
     s_vox_until  = App_Ms() + ms;
 }
 
+/*------------------------------------------------------
+ * Ui_HintCancel - 取消提示行的自动恢复
+ *
+ * 用在"等用户回答对/错"这类场景：这时提示行必须留在原地，不能被定时器
+ * 悄悄改回待机文案。
+ *------------------------------------------------------*/
 static void Ui_HintCancel(void)
 {
     s_vox_active = 0;
 }
 
-/******************************************************
-**  one touch sample, replayed into the state machine
-******************************************************/
+/*------------------------------------------------------
+ * Ui_Touch - 把一次触摸采样分发给当前屏幕的状态机
+ *
+ * 按 s_state 转发到 State_Menu / State_DepositKeypad / State_DoneBack /
+ * State_PickupKeypad / State_Admin。所有按钮的按下/抬起判定都在那些
+ * State_* 里完成，这里只做路由——这正是"事件驱动"替代"每 5ms 轮询"的
+ * 关键一层。
+ *------------------------------------------------------*/
 static void Ui_Touch(uint8_t td_held, uint16_t lx, uint16_t ly)
 {
     switch (s_state)
@@ -69,14 +86,16 @@ static void Ui_Touch(uint8_t td_held, uint16_t lx, uint16_t ly)
     }
 }
 
-/******************************************************
-**  voice events
-**
-**  The pickup keypad owns the same digit buffer as the touch pad, so its
-**  events are injected straight into the keypad; everywhere else they go
-**  through the Voice_Handle* helpers.  Nothing consumes a new digit while a
-**  code waits for the "对 / 错" answer (that is s_voice_pending).
-******************************************************/
+/*------------------------------------------------------
+ * Ui_Voice - 分发一条语音事件
+ *
+ * 两条完全不同的处理路径：
+ *   取件键盘态（ST_PICKUP_KEYPAD）：语音与触摸共用同一个数字缓冲，
+ *     所以数字/删除/整码/重输都直接注入 Keypad_*，不经过 Voice_Handle*
+ *   其它屏幕：走 Voice_HandleDigit/Undo/Pending/Retry/Code/Wake 那套业务
+ *     （6 位码要先复述、等用户说"对/错"，期间用 s_voice_pending 挡住新数字）
+ * VS_RAW 只更新底部提示行（串口已回显过原始数据，界面不再重复）。
+ *------------------------------------------------------*/
 static void Ui_Voice(const app_evt_t *ev)
 {
     switch (ev->a)
@@ -237,9 +256,12 @@ static void Ui_Voice(const app_evt_t *ev)
     }
 }
 
-/******************************************************
-**  a door change: move the UI-side shadow, refresh the band
-******************************************************/
+/*------------------------------------------------------
+ * Ui_DoorState - 处理门阶段变化：同步影子，必要时刷新状态带
+ *
+ * 只有当前画面是投件/取件完成页时才重画，其它页面（菜单、键盘页）
+ * 用户根本看不到状态带，重画纯属浪费 SPI 带宽。
+ *------------------------------------------------------*/
 static void Ui_DoorState(const app_evt_t *ev)
 {
     Door_ShadowSet(ev->a, ev->b, ev->c);
@@ -247,13 +269,19 @@ static void Ui_DoorState(const app_evt_t *ev)
         DoorStatus_Update();
 }
 
-/******************************************************
-**  the flow is over: finish it exactly like the superloop did
-**
-**  Order matters and is preserved: release the code (pickup), tell the
-**  server, speak, then the status bar.  Only then does the DONE screen
-**  step aside - and only if it is still showing this box.
-******************************************************/
+/*------------------------------------------------------
+ * Ui_DoorDone - 一次取放流程结束时的收尾（只在 ui 任务里跑）
+ *
+ * 顺序刻意与老超循环保持一致：先释放/保留取件码 -> 给服务器发一行 ->
+ * 语音播报 -> 更新状态栏 -> 最后才把完成页收掉。
+ * 四种情形：
+ *   ev->x = 1（30s 超时）   门一直没关，按"已取走"处理：清码 + PICKED
+ *   flow = 1（投件）        发 DEPOSITED，码保留给用户
+ *   flow = 2（取件）        清码 + 发 PICKED
+ *   flow = 3（远程开箱）    不动码，只提示门已关
+ * 只有当完成页显示的还是这个箱子时才回主菜单，避免把用户后来切到的
+ * 页面强行覆盖掉。
+ *------------------------------------------------------*/
 static void Ui_DoorDone(const app_evt_t *ev)
 {
     uint8_t box  = ev->a;
@@ -308,9 +336,20 @@ static void Ui_DoorDone(const app_evt_t *ev)
     }
 }
 
-/******************************************************
-**  the UI task
-******************************************************/
+/*------------------------------------------------------
+ * Ui_Task - UI 任务主循环（优先级 5，全系统最高）
+ *
+ * 每轮：阻塞等 q_ui（最多 UI_TICK_MS=50ms）-> 取锁 -> 按事件类型分发
+ * -> 处理四个截止时间 -> 发布快照 -> 解锁。
+ *
+ * 四个截止时间都是"没有事件也必须做"的事：
+ *   聊天 25s 无输入退出 / 语音提示行 2s~5s 后恢复待机 /
+ *   每 2s 一行 STATUS 上行 / 完成页每 200ms 刷一次门状态带
+ *
+ * 为什么整轮都持 m_lcd：几乎所有分支都会画图，逐段取放锁反而容易漏；
+ * 持锁期间只做内存操作与 SPI 绘制，不做阻塞等待，所以 clock 任务不会被饿死。
+ * 队列接收用超时而不是纯阻塞，正是为了这几个截止时间。
+ *------------------------------------------------------*/
 void Ui_Task(void *arg)
 {
     uint32_t next_status = 0;

@@ -18,6 +18,12 @@
 static char    s_last_msg[40] = "\xCF\xB5\xCD\xB3\xBE\xCD\xD0\xF7";
 static uint8_t s_link_shown = 0xFF;   /* 0xFF = repaint needed */
 
+/*------------------------------------------------------
+ * StatusBar_Draw - 重画底部状态栏（底色 + 高亮线 + s_last_msg）
+ *
+ * 只重画屏幕最下面这一条带，不动其它区域——SPI 屏上全屏重绘会明显闪烁。
+ * 调用者必须已持有 m_lcd。
+ *------------------------------------------------------*/
 static void StatusBar_Draw(void)
 {
     LCD_Fill(0, STATUS_BAR_Y, LCD_W - 1, LCD_H - 1, COLOR_PANEL);
@@ -25,6 +31,13 @@ static void StatusBar_Draw(void)
     LCD_ShowStringCN(8, STATUS_BAR_Y + 5, s_last_msg, COLOR_TEXT, COLOR_PANEL, 1);
 }
 
+/*------------------------------------------------------
+ * StatusBar_Set - 更新状态栏文字并立刻重画
+ *
+ * src 决定前缀标签（"语音"/"触屏"），box_id 非 0 时拼成 "[触屏] #2 xxx"。
+ * 文本先格式化进局部 buf[48]，再拷进静态 s_last_msg：菜单整屏重绘时
+ * StatusBar_Draw() 只认 s_last_msg，所以这行提示能"活过"重绘。
+ *------------------------------------------------------*/
 void StatusBar_Set(uint8_t src, uint8_t box_id, const char *msg)
 {
     char buf[48];
@@ -38,6 +51,13 @@ void StatusBar_Set(uint8_t src, uint8_t box_id, const char *msg)
     StatusBar_Draw();
 }
 
+/*------------------------------------------------------
+ * TitleBar_Draw - 画标题栏（渐变底 + 高亮分隔线 + 标题文字）
+ *
+ * 顺手把 s_link_shown 置 0xFF，强制下一次 TitleBar_DrawLink() 重画徽标；
+ * 少了这行，菜单重绘后徽标会停留在旧状态。
+ * 标题栏同时是"隐藏入口"：按住它 3s 进管理员/投件页（见 State_Menu）。
+ *------------------------------------------------------*/
 static void TitleBar_Draw(void)
 {
     LCD_FillGradV(0, 0, LCD_W - 1, 33, UI_TITLE_TOP, UI_TITLE_BOT);
@@ -46,6 +66,14 @@ static void TitleBar_Draw(void)
     s_link_shown = 0xFF;
 }
 
+/*------------------------------------------------------
+ * TitleBar_DrawLink - 右上角链路徽标（已连接 / 未连接）
+ *
+ * 只看两个只读快照：g_link_up（TCP 已建立）或 g_link_fetch（正在借链路抓
+ * 天气），任一为真就显示"已连接"。
+ * 用 s_link_shown 缓存上次状态，没变化就直接返回——这个函数每轮 ui 循环
+ * 都会被调用，不缓存就会变成无意义的 SPI 刷屏。
+ *------------------------------------------------------*/
 void TitleBar_DrawLink(void)
 {
     /* the link task publishes both lamps; the badge semantics are unchanged:
@@ -59,6 +87,12 @@ void TitleBar_DrawLink(void)
                      up ? COLOR_GREEN : COLOR_GRAY, COLOR_BG, 1);
 }
 
+/*------------------------------------------------------
+ * PickBtn_Draw - 画主界面右侧的"取件"大按钮
+ *
+ * pressed 只影响配色（按下更深、边框更亮），不改布局；
+ * 两行文案：大字"取件" + 小字"请输入六位取件码"。
+ *------------------------------------------------------*/
 void PickBtn_Draw(uint8_t pressed)
 {
     uint16_t bg = pressed ? 0x1C29 : 0x2E6E;
@@ -69,6 +103,14 @@ void PickBtn_Draw(uint8_t pressed)
     LCD_ShowStringCN(176, 248, "\xC7\xEB\xCA\xE4\xC8\xEB\xC1\xF9\xCE\xBB\xC8\xA1\xBC\xFE\xC2\xEB", 0xCFDB, bg, 1);
 }
 
+/*------------------------------------------------------
+ * PickBtn_Scan - "取件"大按钮的按下/抬起检测（返回 1 = 一次点击）
+ *
+ * 语义与 Button_Scan() 相同，但命中范围用的是 PICK_X1..PICK_Y2 这组宏：
+ * 这个按钮是手画的圆角块，没有 Button_t 结构体。
+ * 按下态记在全局 s_pick_pressed 里，因为手指从按钮滑到标题栏时
+ * State_Menu 要能把它清掉，否则抬手会误触发取件。
+ *------------------------------------------------------*/
 uint8_t PickBtn_Scan(uint8_t touch_down, uint16_t x, uint16_t y)
 {
     uint8_t click = 0;
@@ -89,6 +131,15 @@ uint8_t PickBtn_Scan(uint8_t touch_down, uint16_t x, uint16_t y)
     return click;
 }
 
+/*------------------------------------------------------
+ * Menu_DrawVoxHint - 主界面底部的语音提示行
+ *
+ * 三种显示：
+ *   有识别文本        -> "听到:xxx"（黄字）
+ *   从没有过 LD3320 数据且开机已超 5s -> 红字"语音模块无响应 请检查接线"
+ *   其余              -> 待机提示"取件说小樱 对话说小智"
+ * 只刷 274..293 这一条，属于"高频小面积重绘"。
+ *------------------------------------------------------*/
 void Menu_DrawVoxHint(const char *raw)
 {
     char buf[48];
@@ -109,6 +160,13 @@ void Menu_DrawVoxHint(const char *raw)
     }
 }
 
+/*------------------------------------------------------
+ * Menu_DrawChatPanel - 画"小智对话"覆盖层（进入对话模式时）
+ *
+ * 置 s_overlay = 1，让 State_Menu 之后只响应返回键；铺 10 个关键词按钮
+ * （纯展示，真正的输入来自 LD3320 的关键词识别），底部画返回按钮并更新
+ * 状态栏。关键词表是 static const，不占栈。
+ *------------------------------------------------------*/
 void Menu_DrawChatPanel(void)
 {
     s_overlay = 1;
@@ -143,6 +201,12 @@ void Menu_DrawChatPanel(void)
     StatusBar_Set(SRC_VOICE, 0, "\xD3\xEF\xD2\xF4\xD2\xD1\xCC\xFD\xB5\xBD");
 }
 
+/*------------------------------------------------------
+ * Guide_ShowPartial - 刷新引导面板里的"已输:______"
+ *
+ * s_vpart / s_vplen 是语音与触摸共用的 6 位缓冲，未输入的位补 '_'，
+ * 用户一眼就能看出还差几位。只重画 204..224 这一条。
+ *------------------------------------------------------*/
 void Guide_ShowPartial(void)
 {
     char shown[8];
@@ -156,6 +220,13 @@ void Guide_ShowPartial(void)
     LCD_ShowStringCN(182, 206, buf, COLOR_GREEN, 0x18C3, 2);
 }
 
+/*------------------------------------------------------
+ * Menu_DrawPickupGuide - 画取件码引导面板（数字键盘 + 删除/重输）
+ *
+ * 12 个按钮按 4 行 3 列写进全局 s_pg_btns[]：State_Menu 之后要拿它们做
+ * 命中测试，所以不能是局部数组。第 10/11 个是"删除/重输"，用黄/红配色
+ * 区分危险动作。置 s_overlay = 1，面板显示期间主菜单不响应。
+ *------------------------------------------------------*/
 void Menu_DrawPickupGuide(void)
 {
     static const char *labels[12] = {
@@ -212,6 +283,13 @@ void Menu_DrawPickupGuide(void)
     StatusBar_Set(SRC_VOICE, 0, "\xC7\xEB\xCB\xB5\xBB\xF2\xB4\xA5\xC3\xFE\xCA\xE4\xC8\xEB\xC8\xA1\xBC\xFE\xC2\xEB");
 }
 
+/*------------------------------------------------------
+ * Menu_DrawAdmin - 管理员页：列出 4 个箱子的取件码与手机号
+ *
+ * 逐箱用 CodeBox_GetEntry() 读 Flash 码表：有码显示 "Box n: <码>" + 电话，
+ * 空箱显示 "Box n: Kong"。数据直接来自 Flash，因此这一页也是"码表有没有
+ * 写坏"的直观证据。局部 buf[32] + CodeEntry 都在栈上（ui 任务栈预算）。
+ *------------------------------------------------------*/
 void Menu_DrawAdmin(void)
 {
     uint8_t i;
@@ -258,6 +336,14 @@ void Menu_DrawAdmin(void)
     Button_Draw(&s_btn_admin_back);
 }
 
+/*------------------------------------------------------
+ * Menu_Draw - 主界面整屏重绘（每次回到 ST_MENU 都走这里）
+ *
+ * 顺序：清屏 -> 标题栏 -> 链路徽标 -> 时钟卡 -> 天气卡 -> 取件按钮
+ *       -> 语音提示行 -> 状态栏。
+ * 同时清 s_overlay / s_pick_pressed：任何覆盖层退出后都必须调它，
+ * 只刷局部会残留旧像素。调用者必须已持 m_lcd。
+ *------------------------------------------------------*/
 void Menu_Draw(void)
 {
     s_overlay = 0;
@@ -275,6 +361,14 @@ void Menu_Draw(void)
     StatusBar_Draw();
 }
 
+/*------------------------------------------------------
+ * DepositDone_Draw - 投件完成页
+ *
+ * 成功：绿字 "#箱号" + 黄字取件码，底部只留"返回"；
+ * 失败（箱满）：红字"已开门" + s_res_msg。
+ * 两种情况都画门状态带（DoorStatus_Draw(132)）和状态栏——门这时还没关，
+ * 用户需要在这一页看到"状态:开/关"的实时变化。
+ *------------------------------------------------------*/
 void DepositDone_Draw(void)
 {
     char buf[32];
@@ -310,6 +404,13 @@ void DepositDone_Draw(void)
     StatusBar_Draw();
 }
 
+/*------------------------------------------------------
+ * PickupDone_Draw - 取件完成页
+ *
+ * 成功：绿字"n号箱已打开" + 两个按钮（"再取一件"回键盘 / "返回"回菜单）；
+ * 失败：红字"取件码无效" + s_res_msg，只有"返回"。
+ * 门状态带从 y=92 开始画，所以这一页的状态条比投件页更早出现。
+ *------------------------------------------------------*/
 void PickupDone_Draw(void)
 {
     char buf[32];

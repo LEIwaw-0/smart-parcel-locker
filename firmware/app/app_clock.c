@@ -37,7 +37,15 @@ static char     s_wx_wlev[8]  = "";
         the clock task parses it out of here, so it is never copied ---- */
 static char s_wx_rx[1100];
 
+/*------------------------------------------------------
+ * Clock_WxBuf - 返回天气 HTTP 正文缓冲区（1100 字节）
+ *
+ * link 任务借链路抓天气时，ESP8266_FetchPoll() 直接往这里写，clock 任务
+ * 再就地解析——全程零拷贝，所以这块缓冲必须是 static（不占栈），
+ * 也是 clock 任务只要 320 字栈的原因之一。
+ *------------------------------------------------------*/
 char *Clock_WxBuf(void)        { return s_wx_rx; }
+/* Clock_WxBufSize - 上面那块缓冲的容量，交给 link 任务做边界检查 */
 uint16_t Clock_WxBufSize(void) { return (uint16_t)sizeof(s_wx_rx); }
 
 
@@ -63,6 +71,14 @@ static const u2g_t U2G[] = {
     { 0x5411, 0xCFF2 }   /* 向 */
 };
 
+/*------------------------------------------------------
+ * DaysFromCivil - 公历年月日 -> 距 1970-01-01 的天数
+ *
+ * Howard Hinnant 的经典算法（无查表、无循环、无时区库）：先把 3 月起算的
+ * "era/yoe/doy" 拆出来，再乘回 146097 天的 400 年周期。
+ * 板子上没有 RTC，时间全靠 HTTP 的 Date 头，所以这里不需要"闰秒/时区"，
+ * 只要能把日期换算成可加减的整数天即可——跨日归一化和星期几都靠它。
+ *------------------------------------------------------*/
 static int32_t DaysFromCivil(int32_t y, int32_t m, int32_t d)
 {
     int32_t era, yoe, doy, doe;
@@ -74,6 +90,13 @@ static int32_t DaysFromCivil(int32_t y, int32_t m, int32_t d)
     return era * 146097 + doe - 719468;
 }
 
+/*------------------------------------------------------
+ * CivilFromDays - 天数 -> 公历年月日（DaysFromCivil 的逆运算）
+ *
+ * 用途是"归一化"：Date 头 GMT+8 换算后可能出现 25 时/32 日这类溢出，
+ * 加一天后重新算一遍年月日，比手写进位分支安全得多。
+ * 结果通过三个指针带回，函数本身不返回。
+ *------------------------------------------------------*/
 static void CivilFromDays(int32_t z, int32_t *py, int32_t *pm, int32_t *pd)
 {
     int32_t era, doe, yoe, y, doy, mp, d, m;
@@ -90,6 +113,13 @@ static void CivilFromDays(int32_t z, int32_t *py, int32_t *pm, int32_t *pd)
     *py = y; *pm = m; *pd = d;
 }
 
+/*------------------------------------------------------
+ * Str_Int - 从 *pp 处解析十进制整数，并把指针推到第一个非数字
+ *
+ * 不跳过前导空格（调用者自己跳过），不处理符号——HTTP 日期里只有
+ * 非负数字。解析失败返回 0，与"数字就是 0"无法区分，所以调用者
+ * 必须依靠后续的分隔符（空格/冒号）来判断格式是否合法。
+ *------------------------------------------------------*/
 static int32_t Str_Int(const char **pp)
 {
     int32_t v = 0;
@@ -99,6 +129,11 @@ static int32_t Str_Int(const char **pp)
     return v;
 }
 
+/*------------------------------------------------------
+ * MonthFromName - 三字母月份名（"Jan".."Dec"）-> 1..12
+ *
+ * 只比前 3 个字符，找不到返回 0（调用者据此判定 Date 头格式不对）。
+ *------------------------------------------------------*/
 static int32_t MonthFromName(const char *p)
 {
     int32_t i;
@@ -108,6 +143,16 @@ static int32_t MonthFromName(const char *p)
     return 0;
 }
 
+/*------------------------------------------------------
+ * Clock_ParseDate - 从 HTTP 应答头里取时间，作为全系统的校时来源
+ *
+ * 输入形如 "Date: Thu, 01 Jan 2026 12:34:56 GMT"，逐段跳过星期名，
+ * 解析 日/月名/年 与 时:分:秒，然后：
+ *   1) GMT -> 北京时间（+8h，跨日交给 CivilFromDays 归一化）
+ *   2) 用 DaysFromCivil 算天数，再算星期几（1970-01-01 是周四）
+ *   3) 清 s_cyc_acc（DWT 累加器）、置 s_clk_valid
+ * 任何一段格式不符都返回 0，调用者会保持"时间同步中"的显示。
+ *------------------------------------------------------*/
 static uint8_t Clock_ParseDate(const char *resp)
 {
     const char *p = strstr(resp, "Date: ");
@@ -147,6 +192,14 @@ static uint8_t Clock_ParseDate(const char *resp)
     return 1;
 }
 
+/*------------------------------------------------------
+ * Wx_TextToGbk - UTF-8 -> GBK，只翻译字库里有的那几个天气字
+ *
+ * 天气接口返回 UTF-8（"东风"、"3级"…），而 16x16 字库是 GBK 索引，所以
+ * 这里做最小映射：U2G[] 里有的汉字转两个 GBK 字节，没有的整字丢弃，
+ * 非法的续字节直接跳过。绝不越界：始终保证 o+2 < dstsz。
+ * 这是"为什么能显示中文天气"的关键一步，也是"只支持几个词"的原因。
+ *------------------------------------------------------*/
 static void Wx_TextToGbk(const char *src, char *dst, uint16_t dstsz)
 {
     uint16_t o = 0;
@@ -184,6 +237,14 @@ static void Wx_TextToGbk(const char *src, char *dst, uint16_t dstsz)
     dst[o] = 0;
 }
 
+/*------------------------------------------------------
+ * Wx_Field - 极简 JSON 取字符串字段：找 "key":"..." 并拷到下一个引号
+ *
+ * 不建树、不递归、不校验转义——只够解析固定格式的天气应答。
+ * 好处是零依赖、栈占用极小（pat[20]）；代价是遇到嵌套同名键或转义字符
+ * 会取错，这也是"下行数据只从可信接口来"能成立的前提。
+ * key 太长（>16 字节）直接返回 0，避免 sprintf 进 pat 时溢出。
+ *------------------------------------------------------*/
 static uint8_t Wx_Field(const char *json, const char *key, char *out, uint16_t outsz)
 {
     char pat[20];
@@ -199,6 +260,16 @@ static uint8_t Wx_Field(const char *json, const char *key, char *out, uint16_t o
     return 1;
 }
 
+/*------------------------------------------------------
+ * Wx_Parse - 从天气 JSON 里抽出 4 个显示字段
+ *
+ *   temp -> 温度（只取整数部分，小数点后直接截断）
+ *   SD   -> 湿度
+ *   WD   -> 风向（UTF-8 转 GBK）
+ *   WS   -> 风力（同上）
+ * temp 是必填项，取不到就整体失败（返回 0，界面保持"获取中"）；
+ * 其余三项缺了就置空/给 "--"，不影响整体成功。
+ *------------------------------------------------------*/
 static uint8_t Wx_Parse(const char *json)
 {
     char tmp[24];
@@ -232,6 +303,12 @@ static uint8_t Wx_Parse(const char *json)
     return 1;
 }
 
+/*------------------------------------------------------
+ * Clock_DrawTime - 只重画时钟卡上的 "HH:MM" 大字
+ *
+ * 每分钟只调一次（跨分/跨日），比整张卡重画省掉大量 SPI 流量，
+ * 也避免闪烁。调用者必须已持 m_lcd。
+ *------------------------------------------------------*/
 static void Clock_DrawTime(void)
 {
     char buf[16];
@@ -239,6 +316,13 @@ static void Clock_DrawTime(void)
     LCD_ShowStringBig(48, 52, buf, COLOR_WHITE, UI_CARD_BG, 5);
 }
 
+/*------------------------------------------------------
+ * Clock_DrawCard - 整张时钟卡（底、边框、时间、日期、星期、时区）
+ *
+ * 未校时（s_clk_valid = 0）时只画"时间同步中 / 请等待联网"就返回——
+ * 板子没有 RTC，上电后在抓到第一次天气之前，时间是不知道的。
+ * 跨日或校时成功后才走完整绘制；平时只走 Clock_DrawTime()。
+ *------------------------------------------------------*/
 void Clock_DrawCard(void)
 {
     static const char *const WD[7] = { "\xC8\xD5", "\xD2\xBB", "\xB6\xFE", "\xC8\xFD", "\xCB\xC4", "\xCE\xE5", "\xC1\xF9" };
@@ -266,6 +350,12 @@ void Clock_DrawCard(void)
     LCD_ShowStringCN(83, 164, "\xB1\xB1\xBE\xA9\xCA\xB1\xBC\xE4", COLOR_DIM, UI_CARD_BG, 1);
 }
 
+/*------------------------------------------------------
+ * Wx_DrawCard - 整张天气卡（温度大字 + ℃ + 湿度 + 风向风力）
+ *
+ * 未取到数据时显示"天气获取中 / 请等待联网"。温度的 ℃ 符号位置按
+ * strlen 现算，所以 "-5" 和 "23" 都能贴在大字右边。
+ *------------------------------------------------------*/
 void Wx_DrawCard(void)
 {
     char buf[32];
@@ -294,6 +384,17 @@ void Wx_DrawCard(void)
     LCD_ShowStringCN(266, 158, buf, COLOR_TEXT, UI_CARD_BG, 1);
 }
 
+/*------------------------------------------------------
+ * Clock_AddSecond - 秒进位（本工程唯一"走时"的地方）
+ *
+ * 秒 -> 分 -> 时 -> 日 -> 月 -> 年 逐级进位，2 月按闰年规则算天数，
+ * 跨日时顺带推星期。paint 标记决定重画范围：
+ *   0 = 只走秒（不画，屏幕上没有秒）
+ *   1 = 跨分/跨时 -> 重画时间
+ *   2 = 跨日/跨月/跨年 -> 整张卡重画
+ * 只在主界面（g_ui_screen 快照）才真正落笔，其它页面不浪费 SPI。
+ * 调用者必须已持 m_lcd。
+ *------------------------------------------------------*/
 static void Clock_AddSecond(void)
 {
     static const uint8_t DIM[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
@@ -342,18 +443,19 @@ static void Clock_AddSecond(void)
     else            Clock_DrawTime();
 }
 
-/******************************************************
-**  the clock task
-**
-**  Runs every 100ms.  It owns the wall clock (DWT cycles -> one second
-**  counter), keeps the title-bar link badge fresh while the main screen is
-**  up, and borrows the ESP8266 link once every ~180s for a weather fetch.
-**
-**  The fetch itself is a request / reply with the link task: Clock_Task
-**  posts an empty app_link_t with LK_FETCH and waits on q_clock for the
-**  outcome.  The HTTP body lands in Clock_WxBuf() (the link task polls
-**  straight into it), so nothing is copied.
-******************************************************/
+/*------------------------------------------------------
+ * Clock_Task - 时钟与天气任务（优先级 2，100ms 自节拍）
+ *
+ * 板子没有 RTC，所以时间靠"借"：
+ *   1) 用 DWT 周期计数（168e6/秒）累加出秒，跨秒就 Clock_AddSecond()。
+ *      单次 dcyc 被限幅在 200ms，防止任务被长时间抢占后一次性补几百秒。
+ *   2) 主界面时顺带刷新标题栏链路徽标（函数内部自带缓存，不会白刷）
+ *   3) 收 q_clock 的抓取结果：成功则解析 Date 校时 + 解析天气 + 只重画
+ *      两张卡（整屏 Menu_Draw 会闪）；失败则不重画，只排 12s 后重试
+ *   4) 到点就向 link 任务"借链路"：先占住 inflight，再 App_FetchPost()，
+ *      并用 60s 的 wait_ms 兜底——link 任务不给回音也算失败，避免永远等下去
+ * 与 link 任务的协作是"请求/应答"，共享数据只有 s_wx_rx 这块 static 缓冲。
+ *------------------------------------------------------*/
 void Clock_Task(void *arg)
 {
     uint32_t next_ms  = (uint32_t)WX_FIRST_MS;  /* first fetch ~6s after boot */

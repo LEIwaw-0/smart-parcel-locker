@@ -127,6 +127,12 @@ static volatile uint8_t s_send_pending = 0;
  * ============================================================ */
 
 /* 发送单个字符，阻塞等待发送完成标志 */
+/*------------------------------------------------------
+ * esp_putc - 阻塞发一个字节到 ESP8266（等 TC 标志）
+ *
+ * 115200 下一个字节约 87us，纯忙等。只在 link 任务里调用，且一次最多发
+ * 一两百字节的 AT 命令/HTTP 请求，所以这点阻塞是可接受的。
+ *------------------------------------------------------*/
 static void esp_putc(char c)
 {
     while (USART_GetFlagStatus(ESP_USART, USART_FLAG_TC) == RESET)
@@ -135,12 +141,24 @@ static void esp_putc(char c)
 }
 
 /* 发送字符串 */
+/*------------------------------------------------------
+ * esp_send - 逐字符发一个字符串（阻塞）
+ *
+ * 只是 esp_putc 的循环包装；不做长度检查，调用方保证 '\0' 结尾。
+ *------------------------------------------------------*/
 static void esp_send(const char *s)
 {
     while (*s) esp_putc(*s++);
 }
 
 /* 发送AT命令（先打印调试信息，再发命令+CRLF） */
+/*------------------------------------------------------
+ * esp_send_cmd - 发一条 AT 命令：先打调试行，再发命令 + CRLF
+ *
+ * 所有出站命令都经过这里，所以串口日志里能完整看到"发了什么"。
+ * printf 会走 s_log_mtx（字符级互斥），在 link 任务上下文是安全的；
+ * 但绝不能在 USART3 中断里调用它（见文件头关于 ISR 不能 printf 的说明）。
+ *------------------------------------------------------*/
 static void esp_send_cmd(const char *cmd)
 {
     printf("[ESP] TX: %s\r\n", cmd);
@@ -151,6 +169,14 @@ static void esp_send_cmd(const char *cmd)
 /* ============================================================
  *  USART3初始化 PB10(TX) / PB11(RX), 115200 8N1
  * ============================================================ */
+/*------------------------------------------------------
+ * ESP8266_Init - 初始化 USART3（PB10 TX / PB11 RX，115200 8N1）
+ *
+ * 配 GPIO 复用、开 RXNE 中断、NVIC 抢占优先级 6（与 USART1/2 统一，满足
+ * FromISR 约束），然后把状态机用到的所有标志清一遍。
+ * 这里**不发任何 AT 命令**：握手完全交给 ESP8266_Tick 的状态机，
+ * 所以初始化不会被模块拖住（模块没插也能正常开机）。
+ *------------------------------------------------------*/
 void ESP8266_Init(void)
 {
     GPIO_InitTypeDef  GPIO_InitStructure;
@@ -229,6 +255,16 @@ void ESP8266_Init(void)
  *  - 不修改s_esp_sent
  *  CLOSED只清s_connected，不触发状态跳转
  * ============================================================ */
+/*------------------------------------------------------
+ * parse_line - AT 响应行解析（在 USART3 中断里执行！）
+ *
+ * 只做两件事：把整行映射成一个"一次性标志"（OK / ERROR / FAIL / SEND OK /
+ * CONNECT / ALREADY CONNECTED / busy p / +CWJAP: / WIFI GOT IP / CLOSED /
+ * '>'），再把整行塞进调试环形队列由 Tick() 去打印。
+ * 三条铁律：绝不 printf（会拖慢 RX 导致 ORE 丢 OK）、绝不改 s_state、
+ * 绝不碰 s_esp_sent——状态机只归 ESP8266_Tick 所有，否则会出现双发。
+ * 例外：CLOSED 会清 s_connected，因为"连接没了"是事实而不是决策。
+ *------------------------------------------------------*/
 static void parse_line(void)
 {
     char buf[ESP_LINE_LEN];
@@ -273,6 +309,17 @@ static void parse_line(void)
  *  逐字节接收，按行组装，遇到\n时调用parse_line()；
  *  遇到"+IPD,<len>:"时切换到载荷捕获模式。
  * ============================================================ */
+/*------------------------------------------------------
+ * USART3_IRQHandler - 逐字节接收：普通行走行缓冲，+IPD 走长度捕获
+ *
+ * 三种模式：
+ *   普通行  ：攒到 '\n' 才处理；看到 "+IPD," 前缀立刻转给专用解析器
+ *   IPD 头  ：逐位收长度数字，遇 ':' 切到载荷模式
+ *   载荷字节：按长度计数收集（**可以包含 \r\n**，所以不能按行切），
+ *             收满置 s_ipd_ready；超长则截断并提前置 ready（防死等）
+ * 另有两个特例：CIPSEND 的 '>' 提示符不带换行，单独识别；行缓冲溢出就
+ * 复位计数重新同步。最后按 ST 手册读 SR+DR 清 ORE。
+ *------------------------------------------------------*/
 void USART3_IRQHandler(void)
 {
     if (USART_GetITStatus(ESP_USART, USART_IT_RXNE) != RESET)
@@ -432,6 +479,14 @@ void USART3_IRQHandler(void)
  *  FS_RECV  : collect +IPD chunks until quiet / timeout
  *  FS_CLOSE : AT+CIPCLOSE, then hand the link back to the main FSM
  * ============================================================ */
+/*------------------------------------------------------
+ * esp_fetch_finish - 结束一次"借链路"抓取，并把主状态机交还中继链接
+ *
+ * 记下结果（1 = 成功，2 = 失败）、清 active，然后把所有握手标志清零，
+ * 主状态机打回 ES_CIPSTART 从头重建服务器的 TCP 连接——因为抓天气期间
+ * 中继链接是被主动断开的（CIPMUX=0 只允许一个 socket）。
+ * 注意 s_fetch_result 会一直保留到 ESP8266_FetchPoll() 取走为止。
+ *------------------------------------------------------*/
 static void esp_fetch_finish(uint8_t result)
 {
     s_fetch_result = result;
@@ -445,6 +500,20 @@ static void esp_fetch_finish(uint8_t result)
     s_state     = ES_CIPSTART;
 }
 
+/*------------------------------------------------------
+ * esp_fetch_tick - 借链路抓天气的 6 态小状态机（每 5ms 走一步）
+ *
+ *   FS_UNLINK: AT+CIPCLOSE        先让出唯一的 socket（否则 CIPSTART 必报错）
+ *   FS_START : AT+CIPSTART="TCP","<host>",80   等 CONNECT/OK
+ *   FS_SEND  : 组 GET 请求 + AT+CIPSEND=<n>     等 '>'
+ *   FS_DATA  : 把请求正文原样推出去              等 SEND OK
+ *   FS_RECV  : 收 +IPD 分片，直到"安静 1.5s"或总超时 15s
+ *   FS_CLOSE : AT+CIPCLOSE                       交还链路
+ * 每个状态都有自己的超时（FETCH_*_TICKS），任何一步失败都先 CLOSE 再
+ * finish(2)，保证不会把链路留在半开状态。
+ * 与主状态机共用 s_esp_sent / s_at_* 标志，但只在 fetch_active 时被调度，
+ * 两者永不并发。
+ *------------------------------------------------------*/
 static void esp_fetch_tick(void)
 {
     switch (s_fetch_state)
@@ -603,6 +672,24 @@ static void esp_fetch_tick(void)
     }
 }
 
+/*------------------------------------------------------
+ * ESP8266_Tick - AT/TCP 主状态机（link 任务每 5ms 调一次）
+ *
+ * 三件事：
+ *   1) 把 ISR 入队的调试行打出来（ISR 里绝不能 printf）
+ *   2) s_tick++（所有超时都以 tick 计）
+ *   3) 若正在抓天气 -> 只跑 esp_fetch_tick() 并直接返回；否则按状态推进
+ *
+ * 主链路状态依次是：ES_INIT -> ATE0 -> CWMODE=1 -> CWJAP -> CIPMUX=0 ->
+ * CIPSENDBUF=0 -> CIPSTART -> ES_READY，运行期再在 READY / SEND_PROMPT /
+ * SEND_DATA / WAIT_IPD 之间循环；失败进 ES_ERROR（1s 后重握手），
+ * WiFi 连续失败 MAX_CWJAP_RETRY 次后进 ES_OFFLINE 不再重试。
+ *
+ * 两个关键约定：
+ *   s_esp_sent 防双发——命令只发一次，置位后等响应或超时
+ *   ESP_RESP_DELAY(~150ms) 之前不看标志，避免把上一条命令的残留 OK 当成
+ *   这一条的结果（否则握手会一路"假成功"）
+ *------------------------------------------------------*/
 void ESP8266_Tick(void)
 
 {
@@ -908,6 +995,13 @@ void ESP8266_Tick(void)
  * ============================================================ */
 
 /* 是否就绪（可发送数据） */
+/*------------------------------------------------------
+ * ESP8266_IsReady - 当前能不能发数据（1 = 可以）
+ *
+ * 条件是"不在抓天气"且状态为 ES_READY / ES_SEND_PROMPT / ES_SEND_DATA /
+ * ES_WAIT_IPD。注意抓天气期间即使用户想发 STATUS 也必须返回 0：
+ * 那时 socket 已经借给天气服务器了。
+ *------------------------------------------------------*/
 uint8_t ESP8266_IsReady(void)
 {
     if (s_fetch_active) return 0;
@@ -918,18 +1012,39 @@ uint8_t ESP8266_IsReady(void)
 }
 
 /* 获取当前状态码（供UI显示） */
+/*------------------------------------------------------
+ * ESP8266_GetStatus - 返回状态机当前状态码（0..12，供 UI/诊断显示）
+ *
+ * link 任务把它发布到 g_link_status 快照，界面与日志据此判断"卡在哪一步"。
+ *------------------------------------------------------*/
 uint8_t ESP8266_GetStatus(void)
 {
     return (uint8_t)s_state;
 }
 
 /* 有消息排队待发送时非零(HELLO, STATUS, BOX...)。调用此函数检查ESP8266_SendText()是否会拒绝新请求。 */
+/*------------------------------------------------------
+ * ESP8266_SendIsPending - 是否有一行文本排队待发（1 = 有）
+ *
+ * 两个用途：一是让调用方知道"现在再 SendText 会被拒绝"；
+ * 二是 ESP8266_FetchStart() 用它拒绝借链路——CIPSEND 握手中间插一条
+ * AT+CIPCLOSE 会被模块当成 TCP 载荷吐出去，直接把状态搞乱。
+ *------------------------------------------------------*/
 uint8_t ESP8266_SendIsPending(void)
 {
     return (uint8_t)s_send_pending;
 }
 
 /* 排队发送一行文本（非阻塞，返回0=失败/不可用） */
+/*------------------------------------------------------
+ * ESP8266_SendText - 排一行文本待发（非阻塞，0 = 被拒绝）
+ *
+ * 只写进 s_sendbuf 并置 pending，真正的发送由 ESP8266_Tick 的
+ * SEND_PROMPT/SEND_DATA 两个状态完成——所以调用方（link 任务）不等网络。
+ * 拒绝条件：空串/超长、已有 pending、链路未就绪。
+ * 会在末尾补一个 '\n'：server.py 按 '\n' 分行，缺了它服务器就一直认为
+ * 客户端没上线（last_seen 永远 null）。
+ *------------------------------------------------------*/
 uint8_t ESP8266_SendText(const char *text)
 {
     uint16_t len = (uint16_t)strlen(text);
@@ -950,6 +1065,13 @@ uint8_t ESP8266_SendText(const char *text)
 }
 
 /* 取下一行服务器回复（无数据返回0） */
+/*------------------------------------------------------
+ * ESP8266_GetResponse - 取一条下行数据（+IPD 载荷），读到即清
+ *
+ * 没有数据返回 0；有数据按 maxlen 截断拷贝并补 0，然后清 ready/len。
+ * 调用方是 link 任务，它把内容包成 EV_CLOUD_LINE 投给 ui——因为载荷里
+ * 可能含 '\r\n'（一条 +IPD 里有多行），所以这里按"整块"取而不按行切。
+ *------------------------------------------------------*/
 uint8_t ESP8266_GetResponse(char *out, uint8_t maxlen)
 {
     uint8_t i;
@@ -965,11 +1087,29 @@ uint8_t ESP8266_GetResponse(char *out, uint8_t maxlen)
 /* ============================================================
  *  非阻塞 HTTP GET 对外接口
  * ============================================================ */
+/*------------------------------------------------------
+ * ESP8266_FetchBusy - 是否正在抓天气（1 = 链路被借走了）
+ *
+ * link 任务把它发布到 g_link_fetch 快照：界面显示"已连接"、cloud 抑制
+ * STATUS、clock 不再重复请求，全靠这一个字节。
+ *------------------------------------------------------*/
 uint8_t ESP8266_FetchBusy(void)
 {
     return s_fetch_active;
 }
 
+/*------------------------------------------------------
+ * ESP8266_FetchStart - 发起一次借链路抓取（0 = 已接受，1/2 = 拒绝）
+ *
+ * 拒绝条件（按检查顺序）：
+ *   1 已有抓取在进行（同时只允许一次）
+ *   2 参数非法（NULL 或 host/path 超长）
+ *   1 有一行上行文本正排队 / 正在 CIPSEND 握手中间——此时插 AT+CIPCLOSE
+ *     会被模块当 TCP 载荷发出去（服务器日志里出现过 "AT+CIPCLOSE"）
+ *   2 链路未就绪
+ * 接受时初始化 fetch 状态为 FS_UNLINK（先断开中继链接再拨天气主机），
+ * 然后把 active 置 1，之后由 esp_fetch_tick() 推进。
+ *------------------------------------------------------*/
 uint8_t ESP8266_FetchStart(const char *host, const char *path)
 {
     if (s_fetch_active) return 1;
@@ -998,6 +1138,13 @@ uint8_t ESP8266_FetchStart(const char *host, const char *path)
     return 0;
 }
 
+/*------------------------------------------------------
+ * ESP8266_FetchPoll - 取抓取结果（0 = 还没结束，1 = 成功，2 = 失败）
+ *
+ * 成功时把正文按 maxlen 拷到 out（超长截断、补 0）；失败时 out 置空串。
+ * 结果取走即清零，所以每次抓取只能被读一次——这正是 clock 任务
+ * "request / reply" 模型能看到"恰好一次结果"的原因。
+ *------------------------------------------------------*/
 uint8_t ESP8266_FetchPoll(char *out, uint16_t maxlen)
 {
     uint16_t i;

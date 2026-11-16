@@ -36,6 +36,14 @@ static uint8_t  s_band_phase_cache = 0xFF;
 static uint8_t  s_band_fb_cache    = 0xFF;
 static uint16_t s_band_y           = 0;
 
+/*------------------------------------------------------
+ * Door_ShadowSet - 更新 UI 侧的"影子"门状态（不动真实跟踪器）
+ *
+ * door 任务拥有 s_phase[]（真实状态），UI 只保留一份由事件驱动的拷贝，
+ * 专门用来画状态带。DoOpenBox() 会在投递请求之前先调它，这样完成页
+ * 立刻就能显示"等待开门"，而不必等 door 任务把事件投回来。
+ * 越界箱号直接忽略，不做任何事。
+ *------------------------------------------------------*/
 void Door_ShadowSet(uint8_t box, uint8_t phase, uint8_t flow)
 {
     if (box < 1 || box > BOX_COUNT) return;
@@ -43,6 +51,14 @@ void Door_ShadowSet(uint8_t box, uint8_t phase, uint8_t flow)
     s_shadow_flow[box - 1]  = flow;
 }
 
+/*------------------------------------------------------
+ * Door_PostEvt - 组装一个 app_evt_t 并投给 ui 任务（非阻塞）
+ *
+ * door 任务对外只通过这条通道说话：EV_DOOR_STATE（阶段变化，刷新状态带）
+ * 和 EV_DOOR_DONE（流程结束，由 ui 去发报文/TTS/回菜单）。
+ * 队列满就丢并计 s_drop_ui——door 绝不能因为 ui 忙而停下来，否则继电器
+ * 看门狗和门磁跟踪会一起停摆。
+ *------------------------------------------------------*/
 static void Door_PostEvt(uint8_t kind, uint8_t a, uint8_t b, uint8_t c, uint16_t x)
 {
     app_evt_t ev;
@@ -56,6 +72,14 @@ static void Door_PostEvt(uint8_t kind, uint8_t a, uint8_t b, uint8_t c, uint16_t
     App_UiPost(&ev);
 }
 
+/*------------------------------------------------------
+ * DoorPromptText - 按当前影子阶段挑状态带的提示语
+ *
+ * 只读 s_res_box / s_shadow_phase / s_shadow_flow，不写任何状态；
+ * 通过 tx 带回文字的起始 x 坐标（中文串宽度不同，居中只能手工调）。
+ * 三段文案分别对应：等待开门 / 门开中请关门 / 门已关流程完成，
+ * 最后一种还要按 flow 区分"投件完成"与"取件完成"。
+ *------------------------------------------------------*/
 static const char *DoorPromptText(uint16_t *tx)
 {
     uint8_t idx   = (uint8_t)(s_res_box - 1);
@@ -77,6 +101,15 @@ static const char *DoorPromptText(uint16_t *tx)
                        : "\xC3\xC5\xD2\xD1\xB9\xD8 \xC8\xA1\xBC\xFE\xCD\xEA\xB3\xC9";
 }
 
+/*------------------------------------------------------
+ * DoorStatus_Update - 刷新完成页上的门状态带（两行）
+ *
+ * 第一行是阶段提示：只在 phase 变化时重画（s_band_phase_cache 比对）；
+ * 第二行是 PCF8574 的实测门磁（关/开），数据来自 g_door_fb 快照。
+ * g_door_fb_ok == 0（最近一次 I2C 读失败）时只画阶段行、跳过门磁行，
+ * 对应老超循环里 Lock_ReadFeedback() == 2 的分支。
+ * 没有结果、箱号异常、影子还在 IDLE 时什么都不画。
+ *------------------------------------------------------*/
 void DoorStatus_Update(void)
 {
     uint8_t fb, idx;
@@ -115,6 +148,13 @@ void DoorStatus_Update(void)
     }
 }
 
+/*------------------------------------------------------
+ * DoorStatus_Draw - 在指定 y 处铺开门状态带并立即画一次
+ *
+ * 把两个缓存置 0xFF（0xFF = 强制重画）、抹掉整条带，再调
+ * DoorStatus_Update()。完成页每次整屏重绘都会调它，所以它同时承担
+ * "状态带复位"和"画首帧"两个职责。
+ *------------------------------------------------------*/
 void DoorStatus_Draw(uint16_t y)
 {
     s_band_y           = y;
@@ -124,15 +164,18 @@ void DoorStatus_Draw(uint16_t y)
     DoorStatus_Update();
 }
 
-/******************************************************
-**  UI-side open request.
-**
-**  The shadow moves first: DepositDone_Draw()/PickupDone_Draw() paint the
-**  band immediately after this call and must already show WAIT-OPEN.
-**  The relay itself is driven by the door task, which is unblocked by the
-**  q_door post; it runs during the 80ms vTaskDelay below (door prio 4 < UI
-**  prio 5, so the UI task really does yield here).
-******************************************************/
+/*------------------------------------------------------
+ * DoOpenBox - UI 侧发起一次开箱（投递请求 + 屏蔽继电器干扰）
+ *
+ * 顺序有讲究：
+ *   1) 先动影子，让紧随其后的完成页绘制已显示"等待开门"
+ *   2) 关背光并等 50ms：卸掉大电流负载，减小吸合瞬间的电源跌落
+ *   3) App_DoorPost()：真正的吸合由 door 任务做，本函数不碰继电器
+ *   4) 等 80ms 让触点与 5V 稳定；这段时间 ui 会让出 CPU（door 优先级 4 <
+ *      ui 的 5，vTaskDelay 期间正好让 door 任务完成吸合）
+ *   5) LCD_Init()：把被继电器 EMI 打乱的 LCD 控制器重新初始化
+ * flow：1 = 投件，2 = 取件，3 = 远程开箱，决定后续语音与是否释放取件码。
+ *------------------------------------------------------*/
 void DoOpenBox(uint8_t box_id, uint8_t src, uint8_t flow)
 {
     Door_ShadowSet(box_id, DOOR_W_OPEN, flow);
@@ -147,6 +190,17 @@ void DoOpenBox(uint8_t box_id, uint8_t src, uint8_t flow)
 /******************************************************
 **  per-box tracking: WAIT-OPEN -> WAIT-CLOSE -> DONE
 ******************************************************/
+/*------------------------------------------------------
+ * Door_Advance - 门状态跟踪主逻辑（200ms 一次，由 door 任务调用）
+ *
+ * 对每个箱子，按 Lock_ReadFeedback() 的读数推进三段状态机：
+ *     WAIT_OPEN  --读到"开"连续 2 次--> WAIT_CLOSE
+ *     WAIT_CLOSE --读到"关"连续 3 次--> DONE
+ * 连续计数 s_db[] 就是去抖：中间任何一次反向读数都会把它清零，
+ * 所以抖动不会造成误判（开箱时门还没被推开、关门时手还在门边都能扛住）。
+ * 取件流程（flow == 2）另有 30s 兜底：门一直不关就按"物品已取走"收尾，
+ * 避免取件码把箱子永久占住。每次状态变化都投一次事件给 ui。
+ *------------------------------------------------------*/
 static void Door_Advance(void)
 {
     uint8_t box;
@@ -202,14 +256,21 @@ static void Door_Advance(void)
     }
 }
 
-/******************************************************
-**  the door task
-**
-**  One 20ms cadence drives everything: the relay auto-off watchdog (the
-**  solenoid must never stay energised beyond LOCK_ON_TIME_MS), the relay
-**  hardware heartbeat, the 200ms PCF8574 feedback poll that feeds the
-**  tracker, and the open requests arriving on q_door.
-******************************************************/
+/*------------------------------------------------------
+ * Door_Task - 门控任务（优先级 4，20ms 节拍 + q_door 请求驱动）
+ *
+ * 一轮四件事：
+ *   1) Lock_Tick()：继电器自动断电看门狗（电磁锁绝不允许超时通电），
+ *      并把当前吸合掩码发布到 g_lock_mask 给诊断/云端看
+ *   1b) 只要有一路继电器在吸合，每 200ms 打一行"期望掩码 vs 硬件回读"，
+ *      粘连/驱动坏了立刻能在串口上看见 MISMATCH
+ *   2) 每 200ms 读 PCF8574 的 P4-P7 门磁，发布 g_door_fb / g_door_fb_ok，
+ *      再调 Door_Advance() 推进跟踪
+ *   3) 阻塞等 q_door（最多 DOOR_LOCK_MS，顺带当 20ms 节拍）：收到请求就
+ *      记录 flow/src、吸合继电器、投 EV_DOOR_STATE
+ *
+ * 它是继电器和跟踪表的唯一写者；ui 只能通过 q_door 与影子副本访问。
+ *------------------------------------------------------*/
 void Door_Task(void *arg)
 {
     uint32_t next_fb_ms = 0;

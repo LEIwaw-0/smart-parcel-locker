@@ -285,6 +285,14 @@ const HZFont_t HZFont[] = {
 
 const int HZFont_Count = sizeof(HZFont) / sizeof(HZFont[0]);
 
+/*------------------------------------------------------
+ * HZ_Lookup - 按 GBK 编码在字库里二分查找点阵（16x16，32 字节）
+ *
+ * HZFont[] 是按 gbk_code 升序排列的（字库生成时排好序），所以这里必须用
+ * 二分而不是线性扫描：字库 280+ 字，界面每画一个汉字都走一次，线性查找
+ * 会明显拖慢重绘。查不到返回 NULL，调用方（LCD_ShowCharCN）退化成 '?'。
+ * 纯只读、可重入，不需要锁。
+ *------------------------------------------------------*/
 const uint8_t *HZ_Lookup(uint16_t gbk_code) {
     int lo = 0, hi = HZFont_Count - 1;
     while (lo <= hi) {

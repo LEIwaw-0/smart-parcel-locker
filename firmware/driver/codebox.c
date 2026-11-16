@@ -26,6 +26,13 @@ static CodeEntry g_table[CODEBOX_COUNT];
 /* xorshift32状态,由手机尾号+box_id播种 */
 static uint32_t g_lfsr;
 
+/*------------------------------------------------------
+ * lfsr_next - xorshift32 伪随机数发生器（走一步）
+ *
+ * 状态存放在 g_lfsr 里，三轮移位异或就出下一个数。不用 rand() 是为了
+ * 不引入 libc 的随机数模块、也不依赖 srand/系统时间——同样的种子一定
+ * 得到同样的取件码，便于复现问题。
+ *------------------------------------------------------*/
 static uint32_t lfsr_next(void)
 {
     uint32_t x = g_lfsr;
@@ -37,6 +44,15 @@ static uint32_t lfsr_next(void)
 }
 
 /* 根据手机尾号+柜格ID生成6位ASCII取件码。phone: 6位ASCII数字。out: 6位ASCII数字+结束符。 */
+/*------------------------------------------------------
+ * gen_code - 由手机号 + 柜格号生成 6 位数字取件码
+ *
+ * 种子 = 手机 6 位数字逐位混入（x131）+ 柜格号（x257）+ 当前 DWT 周期数，
+ * 然后取 6 次 lfsr_next() % 10，拼成 6 个 ASCII 数字。
+ * 必须知道的局限：这是**可预测**的（没有密钥、没有真随机源），只够一个
+ * 4 箱快递柜用；真正安全的码来自云端（SET 命令 -> CodeBox_DirectSet）。
+ * out 需要 7 字节（6 位数字 + 结尾 0）。
+ *------------------------------------------------------*/
 static void gen_code(const uint8_t phone[PHONE_LEN], uint8_t box_id,
                      uint8_t out[CODE_LEN + 1])
 {
@@ -53,6 +69,19 @@ static void gen_code(const uint8_t phone[PHONE_LEN], uint8_t box_id,
 }
 
 /* 将RAM缓存(魔数+表)写入Flash第11扇区。先擦除整个扇区,再逐字节编程。 */
+/*------------------------------------------------------
+ * flash_flush - 把 RAM 里的码表整体写回 Flash 第 11 扇区
+ *
+ * 镜像格式：magic(4) + 保留(4) + 码表。流程是"解锁 -> 清错误标志 ->
+ * 擦整个扇区 -> 逐字节编程 -> 上锁"。
+ * 三个必须知道的代价：
+ *   1) 擦扇区时 Flash 总线被占、CPU 取指停顿，整个系统会停住几十到上百
+ *      毫秒——这段期间任何任务都跑不动（触摸、继电器看门狗都得等）
+ *   2) 擦除失败就直接返回，调用方保留 RAM 副本，下次写入时自然重试
+ *   3) 编程写的是 while(FLASH_ProgramByte(...) != FLASH_COMPLETE);
+ *      硬件真出错时这里会死循环，属已知风险（study/03 的 P3）
+ * buf 约 66 字节，在栈上。
+ *------------------------------------------------------*/
 static void flash_flush(void)
 {
     uint8_t  buf[sizeof(uint32_t) * 2 + sizeof(g_table)];
@@ -86,6 +115,13 @@ static void flash_flush(void)
 }
 
 /* 从Flash加载取件码表。魔数不匹配(空白或损坏)时,重置表为空并写入新副本。 */
+/*------------------------------------------------------
+ * flash_load - 从 Flash 第 11 扇区把码表加载进 RAM
+ *
+ * 先校验魔数：不匹配（芯片是空的、或扇区被别的程序写过）就清零 RAM 表并
+ * 立刻写一份回去，保证"从第一次上电起格式就是对的"。
+ * 校验通过才 memcpy 整张表；此后所有查询都只读 RAM，不再碰 Flash。
+ *------------------------------------------------------*/
 static void flash_load(void)
 {
     const uint8_t *p = (const uint8_t *)CODEBOX_FLASH_ADDR;
@@ -102,6 +138,12 @@ static void flash_load(void)
 
 /* ---------- 公共API ---------- */
 
+/*------------------------------------------------------
+ * CodeBox_Init - 上电初始化码表（加载 + 打印当前占用情况）
+ *
+ * 只读 Flash（除非魔数不对才写一次）。逐箱打印"码 + 手机号"是故意的：
+ * 开机日志里就能看出码表有没有丢，不用等到取件失败才发现。
+ *------------------------------------------------------*/
 void CodeBox_Init(void)
 {
     uint8_t i;
@@ -115,6 +157,15 @@ void CodeBox_Init(void)
     }
 }
 
+/*------------------------------------------------------
+ * CodeBox_Deposit - 投件：找空箱、生成取件码、落盘
+ *
+ * 返回箱号（1..CODEBOX_COUNT），0 表示 4 个箱子全满。
+ * 流程：找第一个 in_use==0 的槽 -> 填 box_id/phone -> gen_code() 生成码
+ * -> 拷给调用方（out_code 可为 NULL）-> 整表写回 Flash。
+ * 注意 flash_flush() 会停住 CPU（见该函数说明），所以投件开门的瞬间会有
+ * 一次短暂停顿，这是 Flash 擦除的固有代价，不是 bug。
+ *------------------------------------------------------*/
 uint8_t CodeBox_Deposit(const uint8_t phone[PHONE_LEN], uint8_t out_code[CODE_LEN + 1])
 {
     uint8_t i;
@@ -147,6 +198,12 @@ uint8_t CodeBox_Deposit(const uint8_t phone[PHONE_LEN], uint8_t out_code[CODE_LE
 }
 
 /* 云端SET: 将云端分配的取件码写入指定柜格,使用户可在柜机键盘输入该取件码本地取件。手机尾号留空因为云端取件基于取件码。 */
+/*------------------------------------------------------
+ * CodeBox_DirectSet - 云端 SET 命令：把指定箱子的码直接改成云端下发的码
+ *
+ * 与 Deposit 的区别：不生成码、不分配箱号，码由云端给；手机号字段清零
+ * （云端取件只认码，不认手机号）。箱号越界返回 0。写完立刻落盘。
+ *------------------------------------------------------*/
 uint8_t CodeBox_DirectSet(uint8_t box_id, const uint8_t code[CODE_LEN])
 {
     uint8_t idx;
@@ -164,6 +221,14 @@ uint8_t CodeBox_DirectSet(uint8_t box_id, const uint8_t code[CODE_LEN])
     return 1;
 }
 
+/*------------------------------------------------------
+ * CodeBox_PickupByCode - 按取件码查箱号（只查询，不删码）
+ *
+ * 逐槽比对 in_use && memcmp(6 字节)，命中返回箱号，否则 0。
+ * 这里**故意只查不删**：码的释放由 Ui_DoorDone() 在"门关好"或"30s 超时"
+ * 之后调 CodeBox_Clear() 完成——门还没关就删码，用户再输一次就失效了。
+ * 每槽都打一行 in_use/match，是"码明明对却取不出来"时最有效的排查信息。
+ *------------------------------------------------------*/
 uint8_t CodeBox_PickupByCode(const uint8_t code[CODE_LEN])
 {
     uint8_t i;
@@ -184,6 +249,12 @@ uint8_t CodeBox_PickupByCode(const uint8_t code[CODE_LEN])
     return 0;
 }
 
+/*------------------------------------------------------
+ * CodeBox_PickupByPhone - 按手机号查箱号（语音取件的兼容路径）
+ *
+ * 投件时存的就是手机号，所以用户报手机号也能取件；同样只查询、不释放。
+ * 命中返回箱号，否则 0。
+ *------------------------------------------------------*/
 uint8_t CodeBox_PickupByPhone(const uint8_t phone[PHONE_LEN])
 {
     uint8_t i;
@@ -197,6 +268,12 @@ uint8_t CodeBox_PickupByPhone(const uint8_t phone[PHONE_LEN])
     return 0;
 }
 
+/*------------------------------------------------------
+ * CodeBox_Clear - 释放一个箱子（清码 + 清手机号 + 落盘）
+ *
+ * 本来就是空箱就直接返回，不产生无谓的 Flash 擦写。这是"取件码把箱子
+ * 永久占住"的唯一出口，写坏一次就白扔一个柜格。
+ *------------------------------------------------------*/
 void CodeBox_Clear(uint8_t box_id)
 {
     uint8_t idx;
@@ -211,6 +288,12 @@ void CodeBox_Clear(uint8_t box_id)
     flash_flush();
 }
 
+/*------------------------------------------------------
+ * CodeBox_GetEntry - 读一个箱子的表项（STATUS 报文 / 管理员页面用）
+ *
+ * 空箱或箱号越界返回 0；out 可为 NULL（只想判断是否占用时）。
+ * 拷的是 RAM 副本、不碰 Flash，所以可以高频调用（STATUS 每 2s 一次）。
+ *------------------------------------------------------*/
 uint8_t CodeBox_GetEntry(uint8_t box_id, CodeEntry *out)
 {
     uint8_t idx;
@@ -221,6 +304,11 @@ uint8_t CodeBox_GetEntry(uint8_t box_id, CodeEntry *out)
     return 1;
 }
 
+/*------------------------------------------------------
+ * CodeBox_CountUsed - 统计已占用的箱子数（0..CODEBOX_COUNT）
+ *
+ * 开机日志和 STATUS 报文都用它；纯 RAM 遍历，最多 4 次比较。
+ *------------------------------------------------------*/
 uint8_t CodeBox_CountUsed(void)
 {
     uint8_t i, n = 0;

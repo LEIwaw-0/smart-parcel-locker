@@ -24,6 +24,12 @@ static const uint8_t SYN_PowerDownCmd[] = {0xFD, 0x00, 0x02, 0x88, 0x77}; /* 进
 #define SYN_MAX_TEXT  96   /* 单帧文本最大字节数 (含标签), 避免帧缓冲溢出 */
 
 /* ===================== UART4 初始化: PC10 TX, 9600, 仅发送 ===================== */
+/*------------------------------------------------------
+ * SYN6288_Init - 初始化 UART4（PC10 TX-only，9600 8N1）
+ *
+ * 只配置 TX：本驱动是单向的（模块 TXD 不接），不读模块回传的状态。
+ * 末尾 delay_ms(500) 是模块上电稳定时间，首条命令前必须等够。
+ *------------------------------------------------------*/
 void SYN6288_Init(void)
 {
     GPIO_InitTypeDef  GPIO_InitStructure;
@@ -57,6 +63,13 @@ void SYN6288_Init(void)
 }
 
 /* ===================== 底层发送 ===================== */
+/*------------------------------------------------------
+ * SYN_SendBytes - 阻塞式整帧发送
+ *
+ * 逐字节等 TXE 再写 DR，最后再等 TC，保证移位寄存器里的字节真的发完了
+ * （否则紧跟的 200ms 延时期间可能还有字节没出去）。
+ * 无 DMA、无中断、无重试：模块是单向的，发不出去也无从得知，只能靠时序。
+ *------------------------------------------------------*/
 static void SYN_SendBytes(const uint8_t *buf, uint16_t len)
 {
     uint16_t i;
@@ -74,6 +87,17 @@ static void SYN_SendBytes(const uint8_t *buf, uint16_t len)
  * 帧: [0xFD][0x00][len+3][0x01][0x01|Music<<4][文本...][ECC]
  * ECC = 0xFD ^ 0x00 ^ (len+3) ^ 0x01 ^ (0x01|Music<<4) ^ 每个文本字节
  */
+/*------------------------------------------------------
+ * SYN_FrameInfo - 组一帧"合成并播放"命令并发送（TTS 的唯一入口）
+ *
+ * 帧结构：FD 00 (len+3) 01 (0x01|music<<4) <GBK 文本> <ECC>
+ *   - 文本截断到 SYN_MAX_TEXT(96) 字节，避免 frame[] 溢出
+ *   - ECC = 从帧头到文本末尾逐字节异或，**不取反**（本芯片的约定）
+ *   - frame[102] 在栈上；文本必须是 GBK（源码里用 \xXX 写死，不靠文件编码）
+ *
+ * 发完等 200ms：芯片要求命令间有最小间隔，连发会丢帧。
+ * music = 0 时不放背景音乐，只读文本。
+ *------------------------------------------------------*/
 void SYN_FrameInfo(uint8_t music, const uint8_t *text)
 {
     uint8_t  frame[SYN_MAX_TEXT + 6];
@@ -103,14 +127,26 @@ void SYN_FrameInfo(uint8_t music, const uint8_t *text)
 }
 
 /* ===================== 控制命令 ===================== */
+/*------------------------------------------------------
+ * SYN_SendCmd - 发送一条定长控制命令（5 字节，ECC 已预算在表里）
+ *
+ * 与文本帧共用同一条节流规则（发完等 200ms），避免命令把合成帧冲掉。
+ *------------------------------------------------------*/
 void SYN_SendCmd(const uint8_t *cmd, uint8_t len)
 {
     SYN_SendBytes(cmd, len);
     delay_ms(200);
 }
 
+/* 以下五个是控制命令的一行包装：都只是 SYN_SendCmd(表项, 5) */
+
+/* SYN_Stop - 立即停止当前合成（新提示音抢占旧播报时用） */
 void SYN_Stop(void)        { SYN_SendCmd(SYN_StopCmd,      sizeof(SYN_StopCmd)); }
+/* SYN_Suspend - 暂停合成，可用 SYN_Recover 从暂停点继续 */
 void SYN_Suspend(void)     { SYN_SendCmd(SYN_SuspendCmd,   sizeof(SYN_SuspendCmd)); }
+/* SYN_Recover - 从暂停点恢复合成 */
 void SYN_Recover(void)     { SYN_SendCmd(SYN_RecoverCmd,   sizeof(SYN_RecoverCmd)); }
+/* SYN_QueryStatus - 查询模块状态（本工程 TX-only，回了也收不到，仅留作调试） */
 void SYN_QueryStatus(void) { SYN_SendCmd(SYN_StatusCmd,    sizeof(SYN_StatusCmd)); }
+/* SYN_PowerDown - 模块进入掉电（省电），本工程实际未调用 */
 void SYN_PowerDown(void)   { SYN_SendCmd(SYN_PowerDownCmd, sizeof(SYN_PowerDownCmd)); }
