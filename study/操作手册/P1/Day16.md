@@ -144,6 +144,28 @@ ps -eo pid,ppid,comm | grep '[s]leep 300'                   # 方括号让 grep 
 
 `-e`（全系统）与 `-o`（自定义列）是两个选项挤在一起；`-e` 单独用时 `ps` 只显示当前终端那几个。
 
+### 5.1 定位用户实例的正确写法（**别记号，记号每次都变**）
+
+```bash
+pgrep -u "$USER" -x systemd                      # 只要一个数：你自己的 systemd --user
+ps -eo pid,ppid,user,comm | grep -w systemd      # 加 user 列才分得开 root 的 1 号和我的用户实例
+```
+
+今天实测：`ps -eo pid,ppid,comm | grep -w systemd` 会打出 **8 行**，其中 `1 0 systemd`（PID 1，root）和 `10983 1 systemd`（我的用户实例）**comm 完全同名**——**只靠 `comm` 分不清谁是谁**，必须加 `user` 列或 `-x systemd` + UID 过滤。
+
+### 5.2 造孤儿并收干净（这次把列名写死）
+
+```bash
+( sleep 600 & )                                  # 中间 shell 一建成 sleep 就退出 → sleep 变孤儿
+ps -eo pid,ppid,user,comm | grep -w sleep        # 第一列=sleep 自己的 PID，第二列=收养者
+kill <第一列那个数>                              # 杀 sleep 本身，别碰第二列！
+```
+
+⚠️ **`kill` 之前先 `ps -p <数字> -o pid,user,comm,args` 看清身份**；第二列是**父进程号**，在图形会话里它可能就是 `systemd --user`——**11-28 我按"第二个数"给指令，把整个桌面拆了**（见 §4 事故）。
+⚠️ 也别用 `pkill sleep` / `killall sleep`：那会连系统服务里叫 sleep 的一起杀。**按 PID 精确杀，且 PID 来自 `pid` 列。**
+
+**结论（面试可直接说）**：任何写死 PID 的脚本或笔记都是错的——**收养者、shell、服务的 PID 每次登录都不同**（我这边三次是 1394 / 1409 / 10983）。要按 **UID + 精确名字 + 完整命令行** 定位，这就是 `pgrep -u` / `pidof` / systemd unit 名比 `kill 1409` 正确的根本原因。
+
 ---
 
 ## 6. 面试题（今天这些数字直接能用）
@@ -163,7 +185,8 @@ ps -eo pid,ppid,comm | grep '[s]leep 300'                   # 方括号让 grep 
 |---|---|---|
 | 1 | **Day 15 复述重考**：fork 页表/物理页计数、COW 触发点、进程 vs 线程可见性——**必须换参数重考**（8KB 缓冲、写 `buf[9000]`、读 3MB） | 11-27 复述未过；11-28 补考因我把答案写在同一条消息里而作废 |
 | 2 | **COW 一次没实测**：`g3.c` + `ru_minflt`，§1.1 那张 1/0/1/256 表现在全是**推断**，不是实测 | 11-27 电脑不在、11-28 排去 O0 |
-| 3 | 孤儿收养者今天只看到 `ppid=1409`，**没记下它的 `comm`**（`ps -p <新号> -o comm=` 一敲就闭环）；顺带确认 `ulimit -u` 是否已回 7340 | 今日事故后未复核 |
+| 3 | ~~孤儿收养者没记下 `comm`~~ **已复核**：重登后 `ulimit -u` = **7340**（配额随登录会话重置，棘轮损伤只留在那个 shell 里）；用户实例新号 = **10983**（`ppid=1`、`comm=systemd`）。**三次登录三个号：1394 → 1409 → 10983** | 今日事故后复核 |
+| 3b | **没正面确认 10983 就是收养者**：需 `( sleep 600 & )` 造孤儿，读它的 `ppid` 是否 = 10983 | 见 §5 最后三条命令 |
 | 4 | `waitpid` 的 `WNOHANG` / `WUNTRACED` / 阻塞回收三种写法没做对比实验 | doc 20 Day 16 主题延伸 |
 | 5 | 晚上项目 **O0（实测 Flash 容量）** 未做：`RCC->FLASHSIZE` @ `0x1FFF7A22` + 芯片丝印。它是 A/B 双扇区与 IAP 的硬闸 | [投递规矩.md](../../../resume/投递规矩.md) / [36 号文档 A1](../../36-存取件码环节问题清单与方案.md) |
 

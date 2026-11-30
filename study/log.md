@@ -99,7 +99,7 @@
 | 11-20 | 以为"文件大小正确"就说明数据完好 | 不 `O_TRUNC` 覆盖前 32KB：**长度仍是 65536**，内容变成 `MIXED`——只查长度的校验**抓不到** | `taint` 实验：`ls -l` 65536 但 `verify B` 报 `MIXED/CORRUPT` |
 | 11-20 | 以为 `stat broken`（断链）会报 No such file | **`stat` 命令默认不追**符号链接（等价 `lstat`），成功显示 `symbolic link`；要追得用 **`stat -L`**。**命令 `stat` ≠ 系统调用 `stat()`** | `stat broken` 成功（13 字节）、`stat -L broken` 报 ENOENT；`mini_ls_stat`（调 `stat()`）也报错 |
 | 11-28 | 以为"进程名额"是 `pid_max` 说了算，且能按 `ps -e` 的进程数算余量 | 先撞的是 **每用户 `RLIMIT_NPROC`（7340）**；`pid_max` = 4194304 根本摸不到。按 300 算出"余量 200"，**实际只造出 122 个僵尸** | `cat /proc/sys/kernel/pid_max`；`ulimit -u` / `ulimit -Hu`；`ps -U gec` = 83 vs `ps -U gec -L` = **394**（配额数任务不是数进程） |
-| 11-28 | 以为 `ulimit -u 500` 只动软限制、跑完能 `ulimit -u unlimited` 改回来 | **不带 `-S`/`-H` 时软硬一起改**，硬限制是**单向棘轮**，普通用户升不回去 → 那个 shell 到死都停在 500 | `ulimit -Hu` 返回 **500**；`ulimit -u unlimited` 报 `Operation not permitted`；**恢复只能靠新开登录会话**（新会话是否回到 7340 = **待复核**，跑一句 `ulimit -u` 即闭环） |
+| 11-28 | 以为 `ulimit -u 500` 只动软限制、跑完能 `ulimit -u unlimited` 改回来 | **不带 `-S`/`-H` 时软硬一起改**，硬限制是**单向棘轮**，普通用户升不回去 → 那个 shell 到死都停在 500 | `ulimit -Hu` 返回 **500**；`ulimit -u unlimited` 报 `Operation not permitted`；**恢复只能靠新开登录会话**（**已复核**：重登后 `ulimit -u` = **7340**，配额随登录会话重置，棘轮损伤只留在那个 shell 及其子进程里） |
 | | | | |
 
 ---
