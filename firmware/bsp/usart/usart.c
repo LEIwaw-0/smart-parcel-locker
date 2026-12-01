@@ -13,21 +13,24 @@
 #include "semphr.h"
 #include "task.h"          /* xTaskGetSchedulerState */
 
-static SemaphoreHandle_t s_log_mtx   = NULL;   /* printf 串行化 */
-static uint8_t           s_uart_ready = 0;     /* raw 输出层就绪标志 */
-static uint8_t           s_in_line    = 0;     /* 1 = 行首前缀已打、本行还没遇到 '\n' */
-static uint8_t           s_line_lock  = 0;     /* 1 = 本行确实持着 s_log_mtx */
+static SemaphoreHandle_t s_log_mtx      = NULL;   /* printf 行串行化 */
+static uint8_t           s_uart_ready   = 0;     /* raw 输出层就绪标志 */
+static uint8_t           s_boot_in_line = 0;     /* 只在调度器启动前用，那时只有一条执行流 */
 
 /* ===================== printf retarget =====================
  * 原来是"字符级"取锁：一个字符只占 87us，锁一放别的任务立刻插进来，
  * 于是日志里出现 "[DIAG] heap free=15664 lock [ESP] TX: AT+CIPSEND=47"
  * 这种半行被插断。现在改成**行级**：一行的第一个字符取锁，'\n' 才放。
  *
- * **取锁必须 portMAX_DELAY，不许留超时退路。** 曾经写"超时 50ms 就无锁照打"，
- * 结果那条退路自己把行状态搞坏：插进来的任务的 '\n' 会清零 s_in_line，
- * 原持锁任务打下一个字符时以为行已结束，去取自己已持有的非递归互斥量，
- * 阻塞到超时 —— 一行被拉长到 830ms，而且前缀插在行中间。
- * 无超时则"只有持锁者在行内"这个不变量成立，s_in_line 等价于持锁者私有。
+ * **判据必须是"锁的持有者是不是我"，不能用全局行标志。**
+ * 曾经用全局 s_in_line 当判据，并声称"取锁无超时 => 只有持锁者在行内"。
+ * 那个不变量是错的：s_in_line 由持锁者置位、却被所有任务读。
+ * diag(1) 持锁打半行时 link(3) 就绪抢占它，link 看到 s_in_line==1
+ * 就跳过取锁直接写字符，遇到 '\n' 便去 give 一把 diag 持有的锁
+ * -> tasks.c:4168 configASSERT(pxTCB == pxCurrentTCB) 停机。
+ * 现在改查 xSemaphoreGetMutexHolder()，行状态天然私有于持锁者。
+ *
+ * 取锁仍必须 portMAX_DELAY，不许超时退路：退路会让非持锁者写进行内。
  * 低优先级任务持锁时靠互斥量的优先级继承推进，不会饿死高优先级。
  *
  * 代价：任何 printf 少了 '\n' 就会把日志永久锁死。已核对全部拼装式行
@@ -44,34 +47,33 @@ static uint8_t           s_line_lock  = 0;     /* 1 = 本行确实持着 s_log_m
  *------------------------------------------------------*/
 int fputc(int ch, FILE *f)
 {
-    if (!s_in_line)
+    uint8_t running = (s_log_mtx != NULL) &&
+                      (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING);
+
+    if (running)
     {
-        uint8_t running = (s_log_mtx != NULL) &&
-                          (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING);
-        if (running)
+        if (xSemaphoreGetMutexHolder(s_log_mtx) != xTaskGetCurrentTaskHandle())
         {
             xSemaphoreTake(s_log_mtx, portMAX_DELAY);
-            s_line_lock = 1;
+            Usart1_RawPutc('[');
+            Usart1_RawPutDec((uint32_t)xTaskGetTickCount());
+            Usart1_RawPutc('|');
+            Usart1_RawPuts(pcTaskGetName(NULL));
+            Usart1_RawPuts("] ");
         }
-
-        Usart1_RawPutc('[');
-        Usart1_RawPutDec(running ? (uint32_t)xTaskGetTickCount() : 0u);
-        Usart1_RawPutc('|');
-        Usart1_RawPuts(running ? pcTaskGetName(NULL) : "boot");
-        Usart1_RawPuts("] ");
-        s_in_line = 1;
+    }
+    else if (!s_boot_in_line)
+    {
+        Usart1_RawPuts("[0|boot] ");
+        s_boot_in_line = 1;
     }
 
     Usart1_RawPutc((char)ch);
 
     if (ch == '\n')
     {
-        s_in_line = 0;
-        if (s_line_lock)
-        {
-            s_line_lock = 0;
-            xSemaphoreGive(s_log_mtx);
-        }
+        if (running) xSemaphoreGive(s_log_mtx);
+        else s_boot_in_line = 0;
     }
     return ch;
 }
