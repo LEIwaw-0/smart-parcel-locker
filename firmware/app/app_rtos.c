@@ -309,7 +309,7 @@ void App_RtosStart(void)
     prvCreate("voice", Voice_Task,  384, 4);
     prvCreate("door",  Door_Task,   384, 4);
     prvCreate("link",  Link_Task,   768, 3);
-    prvCreate("clock", Clock_Task,  320, 2);
+    prvCreate("clock", Clock_Task,  512, 2);
     prvCreate("diag",  Diag_Task,   320, 1);
 
     g_sched_started = 1;
