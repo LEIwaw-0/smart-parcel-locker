@@ -124,7 +124,7 @@
           </OPTHX>
           <Simulator>
             <UseSimulator>0</UseSimulator>
-            <LoadApplicationAtStartup>1</LoadApplicationAtStartup>
+            <LoadApplicationAtStartup>0</LoadApplicationAtStartup>
             <RunToMain>1</RunToMain>
             <RestoreBreakpoints>1</RestoreBreakpoints>
             <RestoreWatchpoints>1</RestoreWatchpoints>
@@ -408,186 +408,186 @@
         <Group>
           <GroupName>app</GroupName>
           <Files>
-              <File>
+            <File>
               <FileName>main.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\main.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_ctx.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_ctx.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_ui.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_ui.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_clock.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_clock.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_door.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_door.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_voice.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_voice.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_cloud.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_cloud.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_flow.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_flow.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>hooks.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\hooks.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_rtos.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_rtos.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_ui_task.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_ui_task.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>app_link.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\app\app_link.c</FilePath>
-              </File>
+            </File>
           </Files>
         </Group>
         <Group>
           <GroupName>driver</GroupName>
           <Files>
-              <File>
+            <File>
               <FileName>pcf8574.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\driver\pcf8574.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>lock.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\driver\lock.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>codebox.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\driver\codebox.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>keypad.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\driver\keypad.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>esp8266.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\driver\esp8266.c</FilePath>
-              </File>
+            </File>
           </Files>
         </Group>
         <Group>
           <GroupName>bsp</GroupName>
           <Files>
-              <File>
+            <File>
               <FileName>lcd.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\tft_lcd\lcd.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>touch.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\tft_lcd\touch.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>font.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\tft_lcd\font.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>button.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\tft_lcd\button.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>hzfont.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\tft_lcd\hzfont.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>ld3320.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\ld3320\ld3320.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>syn6288.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\syn6288\syn6288.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>Delay.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\delay\Delay.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>usart.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\bsp\usart\usart.c</FilePath>
-              </File>
+            </File>
           </Files>
         </Group>
         <Group>
           <GroupName>freertos</GroupName>
           <Files>
-              <File>
+            <File>
               <FileName>tasks.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\freertos\tasks.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>list.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\freertos\list.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>queue.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\freertos\queue.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>port.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\freertos\portable\RVDS\ARM_CM4F\port.c</FilePath>
-              </File>
-              <File>
+            </File>
+            <File>
               <FileName>heap_4.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\freertos\portable\MemMang\heap_4.c</FilePath>
-              </File>
+            </File>
           </Files>
         </Group>
         <Group>
           <GroupName>stdperiph</GroupName>
           <Files>
-              <File>
+            <File>
               <FileName>stm32f4xx_flash.c</FileName>
               <FileType>1</FileType>
               <FilePath>D:\Keil\ARM\Pack\Keil\STM32F4xx_DFP\1.0.8\Device\StdPeriph_Driver\src\stm32f4xx_flash.c</FilePath>
-              </File>
+            </File>
           </Files>
         </Group>
         <Group>

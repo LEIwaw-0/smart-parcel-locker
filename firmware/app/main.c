@@ -110,6 +110,7 @@ int main(void)
         if (csr & RCC_CSR_WDGRSTF)  printf(" WDG");
         if (csr & RCC_CSR_WWDGRSTF) printf(" WWDG");
         if (csr & RCC_CSR_LPWRRSTF) printf(" LPWR");
+		printf("[O0] DEVSIZE=%u KB\r\n", *(volatile uint16_t *)0x1FFF7A22U);
         printf("\r\n");
         RCC->CSR |= RCC_CSR_RMVF;
     }

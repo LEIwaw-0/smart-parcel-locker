@@ -3,7 +3,10 @@
 **
 **  See codebox.h for layout. Uses STM32F4 standard peripheral
 **  FLASH_Unlock / FLASH_EraseSector / FLASH_ProgramByte / FLASH_Lock.
-**  Sector 11 @ 0x080E0000 (128KB, last sector in 512KB F407VE).
+**  Sector 11 @ 0x080E0000 (128KB). 本板丝印 STM32F407VET6 标称 512KB
+**  (末扇区应为 S7 @0x08060000)，但 2026-11-30 实测 S11 可擦写且 S4-S7
+**  首字全 FFFFFFFF -> 实际可用 Flash 超出标称值；换真 512KB VE 板会静默失效。
+**  证据: study/复盘/2026-11-30_O0-Flash容量测试报告.md
 **
 **  Code generation: simple xorshift LFSR seeded from the 6 phone digits
 **  and box_id. Produces 6 ASCII digits. Not cryptographically secure;
@@ -30,8 +33,10 @@ static uint32_t g_lfsr;
  * lfsr_next - xorshift32 伪随机数发生器（走一步）
  *
  * 状态存放在 g_lfsr 里，三轮移位异或就出下一个数。不用 rand() 是为了
- * 不引入 libc 的随机数模块、也不依赖 srand/系统时间——同样的种子一定
- * 得到同样的取件码，便于复现问题。
+ * 不引入 libc 的随机数模块、也不依赖 srand/系统时间。
+ * 注意：lfsr_next 本身确定（同状态同输出），但 gen_code() 的种子里混了
+ * Delay_CycNow()（DWT 周期计数），所以同一手机号+同一箱号每次生成的码
+ * 都不同，**不可复现**。排查只能靠串口打印的实际码，不能靠重算。
  *------------------------------------------------------*/
 static uint32_t lfsr_next(void)
 {
@@ -108,8 +113,7 @@ static void flash_flush(void)
 
     for (i = 0; i < sizeof(buf); i++)
     {
-        while (FLASH_ProgramByte(addr + i, buf[i]) != FLASH_COMPLETE)
-            ;
+        while (FLASH_ProgramByte(addr + i, buf[i]) != FLASH_COMPLETE);
     }
     FLASH_Lock();
 }
