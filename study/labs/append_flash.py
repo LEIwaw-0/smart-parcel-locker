@@ -151,7 +151,7 @@ class Store2:
         self.seq += 1
         self.table = list(table)
         self.next_off += REC
-        if self.next_off >= self.flashes[0].size:
+        if self.next_off + REC > self.flashes[0].size:
             self.next_off = None
 
 
@@ -197,7 +197,7 @@ class Store3:
         self.seq += 1
         self.table = list(table)
         self.next_off += REC
-        if self.next_off >= fl.size:
+        if self.next_off + REC > fl.size:
             self.next_off = None
 
 

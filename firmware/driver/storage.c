@@ -1,5 +1,5 @@
 /******************************************************
-**  storage.c - 追加式 Flash 记录层（档 2：单扇区 S11）
+**  storage.c - 追加式 Flash 记录层（档 3：AB 双扇区）
 **
 **  契约: study/43-取件码追加式存储契约.md
 **  PC 侧等价实现与掉电矩阵: study/labs/append_flash.py
@@ -12,9 +12,13 @@
 **    3) 只有整槽 68 字节全 FF 才算空槽。半截槽里已编程的字节不可复用
 **       （NOR 只能 1->0），必须跳过废弃，损失 68 字节到下次擦除才回收。
 **
-**  已知代价：擦除 128KB 扇区期间 CPU 取指停顿，整机冻结约 1 秒
-**  （DS8626 Rev 12 Table 40，PSIZE=x32 无 VPP: Typ 1s / Max 2s）。
-**  档 2 只有这一个危险窗口；档 3 用 AB 双扇区消灭它。
+**  档 3 相对档 2 的唯一变化：写满时擦的是**另一个**扇区，而不是自己。
+**  擦除期间当前活动扇区仍然满且有效，所以任何掉电点都能读回完整旧版本
+**  ——擦除窗口被消灭（PC 掉电矩阵已验，见契约 §13.4）。
+**  擦除本身仍冻结整机约 1 秒（DS8626 Rev 12 Table 40，PSIZE=x32 无 VPP:
+**  Typ 1s / Max 2s），冻结不可消除，可消除的是"冻结期间无有效数据"。
+**
+**  B 扇区 S10 @0x080C0000 已于 2026-11-30 实测可擦写（契约 S5）。
 ******************************************************/
 #include "storage.h"
 #include "delay.h"
@@ -22,18 +26,27 @@
 #include <stdio.h>
 #include <string.h>
 
-#define STORAGE_BASE      0x080E0000UL
-#define STORAGE_SECTOR    FLASH_Sector_11
 #define STORAGE_VOLTAGE   VoltageRange_3
 #define STORAGE_MAGIC     0xCFB88126UL     /* 旧格式 0xCFB88125 + 1 */
 #define STORAGE_NONE      0xFFFFFFFFUL
 
+typedef struct {
+    uint32_t base;
+    uint16_t sector;
+} storage_bank_t;
+
+static const storage_bank_t s_bank[2] = {
+    { 0x080E0000UL, FLASH_Sector_11 },   /* A */
+    { 0x080C0000UL, FLASH_Sector_10 },   /* B */
+};
+
 static uint32_t s_crc_tab[256];
 static uint8_t  s_tab_ready;
 static uint8_t  s_valid;
+static uint8_t  s_active;                  /* 0 = A, 1 = B */
 static uint32_t s_seq;
-static uint32_t s_best_off;
-static uint32_t s_next_off = STORAGE_NONE;
+static uint32_t s_best_off;                /* 活动扇区内最新有效记录的偏移 */
+static uint32_t s_next_off = STORAGE_NONE; /* 活动扇区内下一个空槽 */
 static uint32_t s_erase_count;
 
 /*------------------------------------------------------
@@ -59,24 +72,21 @@ static void crc32_init(void)
 static uint32_t crc32(const uint8_t *p, uint16_t n)
 {
     uint32_t c = 0xFFFFFFFFUL;
-    while (n--)
-        c = s_crc_tab[(c ^ (uint32_t)*p++) & 0xFFu] ^ (c >> 8);
+    while (n--) c = s_crc_tab[(c ^ *p++) & 0xFFu] ^ (c >> 8);
     return c ^ 0xFFFFFFFFUL;
 }
 
 /*------------------------------------------------------
- * prog_bytes - 逐字节编程，任一次失败立刻返回 0
+ * prog_bytes - 逐字节编程，任一字节失败立刻返回 0
  *
- * 原 codebox.c 写的是 while(FLASH_ProgramByte(...) != FLASH_COMPLETE);
- * 硬件真出错时死循环（O0 报告 P3）。这里改成失败即返回，让调用方保留
- * RAM 副本下次重试，而不是把整机挂死。
+ * 用 FLASH_ProgramByte 而不是 Word：载荷 56 字节里手机号/取件码是 ASCII，
+ * 按字节写最直观，也避免"长度不是 4 的倍数"的边界处理。
  *------------------------------------------------------*/
 static uint8_t prog_bytes(uint32_t addr, const uint8_t *p, uint16_t n)
 {
     uint16_t i;
     for (i = 0; i < n; i++)
-        if (FLASH_ProgramByte(addr + i, p[i]) != FLASH_COMPLETE)
-            return 0;
+        if (FLASH_ProgramByte(addr + i, p[i]) != FLASH_COMPLETE) return 0;
     return 1;
 }
 
@@ -88,26 +98,23 @@ static void flash_open(void)
 }
 
 /*------------------------------------------------------
- * Storage_Init - 扫完整个扇区，定位最新有效记录与第一个空槽
+ * scan_bank - 扫一个扇区的 1927 个槽（上电调，每个扇区各一次）
  *
- * 三种槽：整槽全 FF = 空槽（记下第一个）；magic 对且 CRC 通过 = 有效
- * （参与 seq 竞争）；其余 = 废弃，继续往后。
- * seq 用有符号差值比较，天然处理 uint32 回绕，成本为零。
+ * 三种槽：
+ *   整槽 68 字节全 FF        -> 空槽，记下第一个（*next_off），继续扫
+ *   magic 对 && CRC 通过     -> 有效，参与全局 seq 竞争
+ *   其余                     -> 废弃（半截写入 / 擦除残留），跳过
+ *
+ * seq 用有符号差值比较，天然处理 uint32 回绕：写满 42 亿条也不会选错。
+ * 谁赢谁就是活动扇区（s_active / s_best_off 一起更新）。
  *------------------------------------------------------*/
-void Storage_Init(void)
+static void scan_bank(uint8_t b, uint32_t *next_off)
 {
     uint32_t off;
 
-    if (!s_tab_ready) crc32_init();
-
-    s_valid    = 0;
-    s_seq      = 0;
-    s_best_off = 0;
-    s_next_off = STORAGE_NONE;
-
     for (off = 0; off + STORAGE_REC <= STORAGE_SECTOR_BYTES; off += STORAGE_REC)
     {
-        const uint8_t *r = (const uint8_t *)(STORAGE_BASE + off);
+        const uint8_t *r = (const uint8_t *)(s_bank[b].base + off);
         uint32_t magic, seq, crc;
         uint16_t k;
         uint8_t  blank = 1;
@@ -116,7 +123,7 @@ void Storage_Init(void)
             if (r[k] != 0xFFu) { blank = 0; break; }
         if (blank)
         {
-            if (s_next_off == STORAGE_NONE) s_next_off = off;
+            if (*next_off == STORAGE_NONE) *next_off = off;
             continue;                       /* 不 break：后面可能还有有效记录 */
         }
 
@@ -130,27 +137,62 @@ void Storage_Init(void)
             s_valid    = 1;
             s_seq      = seq;
             s_best_off = off;
+            s_active   = b;
         }
     }
+}
 
-    printf("[STORAGE] init: valid=%d seq=%lu next_off=%ld slots=%u\r\n",
-           (int)s_valid, (unsigned long)s_seq, (long)s_next_off,
-           (unsigned)STORAGE_SLOTS);
+/*------------------------------------------------------
+ * Storage_Init - 上电扫描两个扇区，定位最新有效记录与活动扇区
+ *
+ * 两个扇区都无有效记录（首次上电 / 全新芯片）时活动扇区取 A，
+ * 空槽取 A 的第一个全 FF 槽：若 A 偏移 0 还留着旧格式镜像（codebox.c 的
+ * legacy 迁移），那个槽不是全 FF，所以 next_off 会是 68 而不是 0。
+ *------------------------------------------------------*/
+void Storage_Init(void)
+{
+    uint32_t next_off[2];
+    uint8_t  b;
+
+    if (!s_tab_ready) crc32_init();
+
+    s_valid    = 0;
+    s_seq      = 0;
+    s_best_off = 0;
+    s_active   = 0;
+
+    for (b = 0; b < 2u; b++)
+    {
+        next_off[b] = STORAGE_NONE;
+        scan_bank(b, &next_off[b]);
+    }
+    if (!s_valid) s_active = 0;
+    s_next_off = next_off[s_active];
+
+    printf("[STORAGE] scan: A(S11) next=%ld  B(S10) next=%ld\r\n",
+           (long)next_off[0], (long)next_off[1]);
+    printf("[STORAGE] init: valid=%d seq=%lu bank=%c next_off=%ld slots=%u\r\n",
+           (int)s_valid, (unsigned long)s_seq, s_active ? 'B' : 'A',
+           (long)s_next_off, (unsigned)STORAGE_SLOTS);
 }
 
 uint8_t Storage_Load(uint8_t *out)
 {
     if (!s_valid) return 0;
-    memcpy(out, (const void *)(STORAGE_BASE + s_best_off + 8), STORAGE_PAYLOAD);
+    memcpy(out, (const void *)(s_bank[s_active].base + s_best_off + 8),
+           STORAGE_PAYLOAD);
     return 1;
 }
 
 /*------------------------------------------------------
- * Storage_Save - 追加一条记录；写满则先擦扇区（档 2 唯一的危险窗口）
+ * Storage_Save - 追加一条记录；写满则擦**另一个**扇区并切过去
  *
  * 物理写入顺序 seq+payload -> crc -> magic，magic 是提交标记。
  * CRC 覆盖偏移 0..63（含 magic），所以先在 RAM 里算好再落盘。
- * 擦除失败或编程失败都返回 0，RAM 副本由调用方保留，下次写入自然重试。
+ *
+ * GC 三步的顺序不可换：先擦对方 -> 擦成功才改 s_active/s_next_off ->
+ * 再写新记录。擦除失败直接返回 0，状态一个字节都不动，下次写入自然重试
+ * （幂等）。此刻活动扇区仍然满且有效，掉电也读得回完整旧版本。
  *------------------------------------------------------*/
 uint8_t Storage_Save(const uint8_t *in)
 {
@@ -176,23 +218,29 @@ uint8_t Storage_Save(const uint8_t *in)
 
     if (s_next_off == STORAGE_NONE)
     {
-        if (FLASH_EraseSector(STORAGE_SECTOR, STORAGE_VOLTAGE) != FLASH_COMPLETE)
+        uint8_t other = (uint8_t)(1u - s_active);
+        if (FLASH_EraseSector(s_bank[other].sector, STORAGE_VOLTAGE) != FLASH_COMPLETE)
         {
             t1 = Delay_CycNow();
             FLASH_Lock();
-            printf("[STORAGE] GC erase FAIL after %lu ms\r\n",
-                   (unsigned long)((t1 - t0) / cyc_ms));
+            printf("[STORAGE] GC erase %c FAIL after %lu ms (active stays %c)\r\n",
+                   other ? 'B' : 'A',
+                   (unsigned long)((t1 - t0) / cyc_ms),
+                   s_active ? 'B' : 'A');
             return 0;
         }
         t1 = Delay_CycNow();
         s_erase_count++;
+        s_active   = other;
         s_next_off = 0;
-        printf("[STORAGE] GC erase=%lu ms (count=%lu)\r\n",
+        printf("[STORAGE] GC erase %c=%lu ms -> active %c (count=%lu)\r\n",
+               other ? 'B' : 'A',
                (unsigned long)((t1 - t0) / cyc_ms),
+               other ? 'B' : 'A',
                (unsigned long)s_erase_count);
     }
 
-    base = STORAGE_BASE + s_next_off;
+    base = s_bank[s_active].base + s_next_off;
     ok = prog_bytes(base + 4, rec + 4, 60)      /* seq + payload */
       && prog_bytes(base + 64, rec + 64, 4)     /* crc           */
       && prog_bytes(base + 0, rec + 0, 4);      /* magic 最后写  */
@@ -201,7 +249,8 @@ uint8_t Storage_Save(const uint8_t *in)
 
     if (!ok)
     {
-        printf("[STORAGE] save FAIL at off=%lu\r\n", (unsigned long)s_next_off);
+        printf("[STORAGE] save FAIL bank=%c off=%lu\r\n",
+               s_active ? 'B' : 'A', (unsigned long)s_next_off);
         return 0;
     }
 
@@ -212,13 +261,15 @@ uint8_t Storage_Save(const uint8_t *in)
     if (s_next_off + STORAGE_REC > STORAGE_SECTOR_BYTES)
         s_next_off = STORAGE_NONE;
 
-    printf("[STORAGE] save seq=%lu off=%lu prog=%lu us erases=%lu\r\n",
-           (unsigned long)s_seq, (unsigned long)s_best_off,
+    printf("[STORAGE] save seq=%lu bank=%c off=%lu prog=%lu us erases=%lu\r\n",
+           (unsigned long)s_seq, s_active ? 'B' : 'A',
+           (unsigned long)s_best_off,
            (unsigned long)((t2 - t1) / cyc_us),
            (unsigned long)s_erase_count);
     return 1;
 }
 
-uint32_t Storage_Seq(void)        { return s_seq; }
-uint32_t Storage_EraseCount(void) { return s_erase_count; }
-uint32_t Storage_NextOff(void)    { return s_next_off; }
+uint32_t Storage_Seq(void)          { return s_seq; }
+uint32_t Storage_EraseCount(void)   { return s_erase_count; }
+uint32_t Storage_NextOff(void)      { return s_next_off; }
+uint8_t  Storage_ActiveSector(void) { return s_active; }
