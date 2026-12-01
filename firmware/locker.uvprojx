@@ -489,6 +489,11 @@
               <FilePath>.\driver\codebox.c</FilePath>
             </File>
             <File>
+              <FileName>storage.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\driver\storage.c</FilePath>
+            </File>
+            <File>
               <FileName>keypad.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\driver\keypad.c</FilePath>

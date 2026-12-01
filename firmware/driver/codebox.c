@@ -1,9 +1,10 @@
 /******************************************************
 **  codebox.c - 6-digit pickup code table (Flash-backed)
 **
-**  See codebox.h for layout. Uses STM32F4 standard peripheral
-**  FLASH_Unlock / FLASH_EraseSector / FLASH_ProgramByte / FLASH_Lock.
-**  Sector 11 @ 0x080E0000 (128KB). 本板丝印 STM32F407VET6 标称 512KB
+**  落盘交给 storage.c（追加式记录层，契约 study/43）。本文件只管码表语义：
+**  找空箱、生成码、查码、释放箱。RAM 副本 g_table 仍是唯一查询源。
+**
+**  扇区 S11 @0x080E0000 (128KB)。本板丝印 STM32F407VET6 标称 512KB
 **  (末扇区应为 S7 @0x08060000)，但 2026-11-30 实测 S11 可擦写且 S4-S7
 **  首字全 FFFFFFFF -> 实际可用 Flash 超出标称值；换真 512KB VE 板会静默失效。
 **  证据: study/复盘/2026-11-30_O0-Flash容量测试报告.md
@@ -14,15 +15,17 @@
 ******************************************************/
 #include "codebox.h"
 #include "delay.h"
-#include "stm32f4xx_flash.h"
+#include "storage.h"
 #include <stdio.h>
 #include <string.h>
 
-#define CODEBOX_FLASH_ADDR   0x080E0000UL
-#define CODEBOX_SECTOR       FLASH_Sector_11
-#define CODEBOX_VOLTAGE      VoltageRange_3
+/* 只用于读旧格式（整擦整写时代）的遗留镜像，做一次性迁移 */
+#define CODEBOX_LEGACY_ADDR  0x080E0000UL
 
 static CodeEntry g_table[CODEBOX_COUNT];
+
+/* 载荷长度必须与 storage 层一致，否则落盘会静默截断 */
+typedef char codebox_payload_size_check[(sizeof(g_table) == STORAGE_PAYLOAD) ? 1 : -1];
 
 /* ---------- 内部辅助函数 ---------- */
 
@@ -73,102 +76,46 @@ static void gen_code(const uint8_t phone[PHONE_LEN], uint8_t box_id,
     out[CODE_LEN] = 0;
 }
 
-/* 将RAM缓存(魔数+表)写入Flash第11扇区。先擦除整个扇区,再逐字节编程。 */
 /*------------------------------------------------------
- * flash_flush - 把 RAM 里的码表整体写回 Flash 第 11 扇区
+ * legacy_load - 一次性迁移：读旧格式（整擦整写时代）的镜像
  *
- * 镜像格式：magic(4) + 保留(4) + 码表。流程是"解锁 -> 清错误标志 ->
- * 擦整个扇区 -> 逐字节编程 -> 上锁"。
- * 三个必须知道的代价：
- *   1) 擦扇区时 Flash 总线被占、CPU 取指停顿，整个系统停住（触摸、继电器
- *      看门狗都得等）。停多久：DS8626 Rev 12 Table 40，128KB 扇区、
- *      PSIZE=x32、无 VPP -> Typ 1s / Max 2s。原注释写"几十到上百毫秒"
- *      是错的，已按手册改正；下面用 DWT 实测打印，读数即证据。
- *   2) 擦除失败就直接返回，调用方保留 RAM 副本，下次写入时自然重试
- *   3) 编程写的是 while(FLASH_ProgramByte(...) != FLASH_COMPLETE);
- *      硬件真出错时这里会死循环，属已知风险（study/03 的 P3）
- * buf = 4(magic) + 4(保留) + 4*14(表) = 64 字节，在栈上。
+ * 旧布局：偏移 0 = CODEBOX_MAGIC(0xCFB88125)，偏移 8 = 码表。
+ * 命中就把表拷出来，由 CodeBox_Init 追加成第一条新格式记录。
+ * **迁移不擦除**：旧镜像原地留着当废弃槽，新记录追加到偏移 68。
+ * 反复上电也幂等——第二次上电扫描就能找到新格式记录，不会再走这里。
  *------------------------------------------------------*/
-static void flash_flush(void)
+static uint8_t legacy_load(void)
 {
-    uint8_t  buf[sizeof(uint32_t) * 2 + sizeof(g_table)];
-    uint32_t addr = CODEBOX_FLASH_ADDR;
-    uint16_t i;
-    uint32_t t0, t1, t2;
-    uint32_t cyc_per_ms = SystemCoreClock / 1000u;
-    uint32_t cyc_per_us = SystemCoreClock / 1000000u;
-
-    /* 构建镜像: 魔数 + 保留 + 表 */
-    {
-        uint32_t magic = CODEBOX_MAGIC;
-        memcpy(buf + 0, &magic, 4);
-        memset(buf + 4, 0, 4);
-        memcpy(buf + 8, g_table, sizeof(g_table));
-    }
-
-    FLASH_Unlock();
-    FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR |
-                    FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
-
-    t0 = Delay_CycNow();
-    if (FLASH_EraseSector(CODEBOX_SECTOR, CODEBOX_VOLTAGE) != FLASH_COMPLETE)
-    {
-        t1 = Delay_CycNow();
-        printf("[CODEBOX] flush: erase FAIL after %lu ms\r\n",
-               (unsigned long)((t1 - t0) / cyc_per_ms));
-        FLASH_Lock();
-        return;   /* 擦除失败: 调用方保留RAM副本,下次写入时重试 */
-    }
-    t1 = Delay_CycNow();
-
-    for (i = 0; i < sizeof(buf); i++)
-    {
-        while (FLASH_ProgramByte(addr + i, buf[i]) != FLASH_COMPLETE);
-    }
-    t2 = Delay_CycNow();
-    FLASH_Lock();
-
-    printf("[CODEBOX] flush: erase=%lu ms prog=%lu us total=%lu ms bytes=%u\r\n",
-           (unsigned long)((t1 - t0) / cyc_per_ms),
-           (unsigned long)((t2 - t1) / cyc_per_us),
-           (unsigned long)((t2 - t0) / cyc_per_ms),
-           (unsigned)sizeof(buf));
-}
-
-/* 从Flash加载取件码表。魔数不匹配(空白或损坏)时,重置表为空并写入新副本。 */
-/*------------------------------------------------------
- * flash_load - 从 Flash 第 11 扇区把码表加载进 RAM
- *
- * 先校验魔数：不匹配（芯片是空的、或扇区被别的程序写过）就清零 RAM 表并
- * 立刻写一份回去，保证"从第一次上电起格式就是对的"。
- * 校验通过才 memcpy 整张表；此后所有查询都只读 RAM，不再碰 Flash。
- *------------------------------------------------------*/
-static void flash_load(void)
-{
-    const uint8_t *p = (const uint8_t *)CODEBOX_FLASH_ADDR;
+    const uint8_t *p = (const uint8_t *)CODEBOX_LEGACY_ADDR;
     uint32_t magic;
     memcpy(&magic, p, 4);
-    if (magic != CODEBOX_MAGIC)
-    {
-        memset(g_table, 0, sizeof(g_table));
-        flash_flush();
-        return;
-    }
+    if (magic != CODEBOX_MAGIC) return 0;
     memcpy(g_table, p + 8, sizeof(g_table));
+    return 1;
 }
 
 /* ---------- 公共API ---------- */
 
 /*------------------------------------------------------
- * CodeBox_Init - 上电初始化码表（加载 + 打印当前占用情况）
+ * CodeBox_Init - 上电初始化码表（扫描 + 必要时迁移/格式化 + 打印占用）
  *
- * 只读 Flash（除非魔数不对才写一次）。逐箱打印"码 + 手机号"是故意的：
- * 开机日志里就能看出码表有没有丢，不用等到取件失败才发现。
+ * Storage_Init 扫完 1927 个槽找最新有效记录。找不到就分两种情况：
+ * 旧格式镜像还在 -> 迁移；扇区全空 -> 写一条空表建立格式。
+ * 逐箱打印"码 + 手机号"是故意的：开机日志里就能看出码表有没有丢。
  *------------------------------------------------------*/
 void CodeBox_Init(void)
 {
     uint8_t i;
-    flash_load();
+
+    Storage_Init();
+    if (!Storage_Load((uint8_t *)g_table))
+    {
+        if (legacy_load())
+            printf("[CODEBOX] migrate legacy table -> append seq 1\r\n");
+        else
+            memset(g_table, 0, sizeof(g_table));
+        Storage_Save((const uint8_t *)g_table);
+    }
     printf("[CODEBOX] Init: %d boxes used\r\n", CodeBox_CountUsed());
     for (i = 0; i < CODEBOX_COUNT; i++)
     {
@@ -184,8 +131,8 @@ void CodeBox_Init(void)
  * 返回箱号（1..CODEBOX_COUNT），0 表示 4 个箱子全满。
  * 流程：找第一个 in_use==0 的槽 -> 填 box_id/phone -> gen_code() 生成码
  * -> 拷给调用方（out_code 可为 NULL）-> 整表写回 Flash。
- * 注意 flash_flush() 会停住 CPU（见该函数说明），所以投件开门的瞬间会有
- * 一次短暂停顿，这是 Flash 擦除的固有代价，不是 bug。
+ * 落盘是追加一条 68 字节记录（约 1ms），不再整擦扇区。只有扇区写满
+ * （1927 条之后）那一次才会擦除并冻结整机约 1 秒，见 storage.c。
  *------------------------------------------------------*/
 uint8_t CodeBox_Deposit(const uint8_t phone[PHONE_LEN], uint8_t out_code[CODE_LEN + 1])
 {
@@ -214,7 +161,7 @@ uint8_t CodeBox_Deposit(const uint8_t phone[PHONE_LEN], uint8_t out_code[CODE_LE
         printf("[CODEBOX] Deposit: phone=%.6s -> box=%d code=%.6s\r\n",
                phone, box, e->code);
     }
-    flash_flush();
+    Storage_Save((const uint8_t *)g_table);
     return box;
 }
 
@@ -238,7 +185,7 @@ uint8_t CodeBox_DirectSet(uint8_t box_id, const uint8_t code[CODE_LEN])
         memcpy(e->code, code, CODE_LEN);
     }
     printf("[CODEBOX] DirectSet: box=%d code=%.6s\r\n", box_id, code);
-    flash_flush();
+    Storage_Save((const uint8_t *)g_table);
     return 1;
 }
 
@@ -306,7 +253,7 @@ void CodeBox_Clear(uint8_t box_id)
     g_table[idx].box_id = 0;
     memset(g_table[idx].phone, 0, PHONE_LEN);
     memset(g_table[idx].code, 0, CODE_LEN);
-    flash_flush();
+    Storage_Save((const uint8_t *)g_table);
 }
 
 /*------------------------------------------------------
