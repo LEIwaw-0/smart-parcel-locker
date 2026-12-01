@@ -15,41 +15,54 @@
 
 static SemaphoreHandle_t s_log_mtx   = NULL;   /* printf 串行化 */
 static uint8_t           s_uart_ready = 0;     /* raw 输出层就绪标志 */
+static uint8_t           s_in_line    = 0;     /* 1 = 行首前缀已打、本行还没遇到 '\n' */
 
 /* ===================== printf retarget =====================
- * 多任务下 printf 会被字符级打断（A 任务打出半个数字，B 任务插进来），
- * 所以这里按"字符"粒度取日志互斥量：占用极短（115200 下一个字符 87us），
- * 谁也不会因为打印饿死别人。取锁失败（超时）时仍然照打，宁可日志交错，
- * 也不能把日志丢掉。
- * 调度器启动前（开机那一串 BOOT 打印）不取锁：此时只有一条执行流。
+ * 原来是"字符级"取锁：一个字符只占 87us，锁一放别的任务立刻插进来，
+ * 于是日志里出现 "[DIAG] heap free=15664 lock [ESP] TX: AT+CIPSEND=47"
+ * 这种半行被插断。现在改成**行级**：一行的第一个字符取锁，'\n' 才放。
+ * 代价是持锁时间从 87us 变成一整行（60 字符约 5ms）；互斥量带优先级继承，
+ * 高优先级任务不会被低优先级的打印饿死。
+ * 取锁超时（50ms）仍然照打：宁可日志交错，也不能把日志丢掉。
+ *
+ * 另外每行行首自动插 "[<毫秒>|<任务名>] "，190 处 printf 一处都不用改。
+ * 毫秒来自 1000Hz 的 tick；调度器启动前记 0、任务名记 boot。
  * ============================================================ */
 /*------------------------------------------------------
  * fputc - printf 重定向到 USART1（armcc / newlib 都走这里）
  *
- * 多任务下 printf 会被字符级打断（A 任务打出半个数字、B 任务插进来），
- * 所以按"字符"粒度取日志互斥量：持锁时间只有一个字符的发送时间
- * （115200 下约 87us），谁也不会因为打印饿死别人。
- * 取锁超时（50ms）时仍然照打：宁可日志交错，也不能把日志丢掉。
- * 调度器启动前（开机那串 BOOT 打印）不取锁——此时只有一条执行流。
- * 等的是 TC 而不是 TXE：确保字符真的移出去，避免尾部字节被后来的覆盖。
+ * 行原子 + 行首前缀。放锁前用 xSemaphoreGetMutexHolder 确认锁真在自己手上：
+ * 取锁超时的那条退路里锁属于别人，误 give 会把互斥量计数搞坏。
+ * 前缀走 Usart1_Raw* 而不是递归调 fputc，否则会自己插自己。
+ * 等的是 TC 而不是 TXE（在 RawPutc 里）：确保字符真的移出去。
  *------------------------------------------------------*/
 int fputc(int ch, FILE *f)
 {
-    if ((s_log_mtx != NULL) && (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED))
+    uint8_t running = (s_log_mtx != NULL) &&
+                      (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING);
+
+    if (!s_in_line)
     {
-        if (xSemaphoreTake(s_log_mtx, pdMS_TO_TICKS(50)) == pdTRUE)
-        {
-            while (USART_GetFlagStatus(USART1, USART_FLAG_TC) == RESET)
-                ;
-            USART_SendData(USART1, (uint8_t)ch);
-            xSemaphoreGive(s_log_mtx);
-            return ch;
-        }
+        if (running)
+            (void)xSemaphoreTake(s_log_mtx, pdMS_TO_TICKS(50));
+
+        Usart1_RawPutc('[');
+        Usart1_RawPutDec(running ? (uint32_t)xTaskGetTickCount() : 0u);
+        Usart1_RawPutc('|');
+        Usart1_RawPuts(running ? pcTaskGetName(NULL) : "boot");
+        Usart1_RawPuts("] ");
+        s_in_line = 1;
     }
 
-    while (USART_GetFlagStatus(USART1, USART_FLAG_TC) == RESET)
-        ;
-    USART_SendData(USART1, (uint8_t)ch);
+    Usart1_RawPutc((char)ch);
+
+    if (ch == '\n')
+    {
+        s_in_line = 0;
+        if (running &&
+            (xSemaphoreGetMutexHolder(s_log_mtx) == xTaskGetCurrentTaskHandle()))
+            xSemaphoreGive(s_log_mtx);
+    }
     return ch;
 }
 
