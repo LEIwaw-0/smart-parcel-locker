@@ -80,18 +80,23 @@ static void gen_code(const uint8_t phone[PHONE_LEN], uint8_t box_id,
  * 镜像格式：magic(4) + 保留(4) + 码表。流程是"解锁 -> 清错误标志 ->
  * 擦整个扇区 -> 逐字节编程 -> 上锁"。
  * 三个必须知道的代价：
- *   1) 擦扇区时 Flash 总线被占、CPU 取指停顿，整个系统会停住几十到上百
- *      毫秒——这段期间任何任务都跑不动（触摸、继电器看门狗都得等）
+ *   1) 擦扇区时 Flash 总线被占、CPU 取指停顿，整个系统停住（触摸、继电器
+ *      看门狗都得等）。停多久：DS8626 Rev 12 Table 40，128KB 扇区、
+ *      PSIZE=x32、无 VPP -> Typ 1s / Max 2s。原注释写"几十到上百毫秒"
+ *      是错的，已按手册改正；下面用 DWT 实测打印，读数即证据。
  *   2) 擦除失败就直接返回，调用方保留 RAM 副本，下次写入时自然重试
  *   3) 编程写的是 while(FLASH_ProgramByte(...) != FLASH_COMPLETE);
  *      硬件真出错时这里会死循环，属已知风险（study/03 的 P3）
- * buf 约 66 字节，在栈上。
+ * buf = 4(magic) + 4(保留) + 4*14(表) = 64 字节，在栈上。
  *------------------------------------------------------*/
 static void flash_flush(void)
 {
     uint8_t  buf[sizeof(uint32_t) * 2 + sizeof(g_table)];
     uint32_t addr = CODEBOX_FLASH_ADDR;
     uint16_t i;
+    uint32_t t0, t1, t2;
+    uint32_t cyc_per_ms = SystemCoreClock / 1000u;
+    uint32_t cyc_per_us = SystemCoreClock / 1000000u;
 
     /* 构建镜像: 魔数 + 保留 + 表 */
     {
@@ -105,17 +110,29 @@ static void flash_flush(void)
     FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR |
                     FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
 
+    t0 = Delay_CycNow();
     if (FLASH_EraseSector(CODEBOX_SECTOR, CODEBOX_VOLTAGE) != FLASH_COMPLETE)
     {
+        t1 = Delay_CycNow();
+        printf("[CODEBOX] flush: erase FAIL after %lu ms\r\n",
+               (unsigned long)((t1 - t0) / cyc_per_ms));
         FLASH_Lock();
         return;   /* 擦除失败: 调用方保留RAM副本,下次写入时重试 */
     }
+    t1 = Delay_CycNow();
 
     for (i = 0; i < sizeof(buf); i++)
     {
         while (FLASH_ProgramByte(addr + i, buf[i]) != FLASH_COMPLETE);
     }
+    t2 = Delay_CycNow();
     FLASH_Lock();
+
+    printf("[CODEBOX] flush: erase=%lu ms prog=%lu us total=%lu ms bytes=%u\r\n",
+           (unsigned long)((t1 - t0) / cyc_per_ms),
+           (unsigned long)((t2 - t1) / cyc_per_us),
+           (unsigned long)((t2 - t0) / cyc_per_ms),
+           (unsigned)sizeof(buf));
 }
 
 /* 从Flash加载取件码表。魔数不匹配(空白或损坏)时,重置表为空并写入新副本。 */
