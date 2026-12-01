@@ -16,14 +16,22 @@
 static SemaphoreHandle_t s_log_mtx   = NULL;   /* printf 串行化 */
 static uint8_t           s_uart_ready = 0;     /* raw 输出层就绪标志 */
 static uint8_t           s_in_line    = 0;     /* 1 = 行首前缀已打、本行还没遇到 '\n' */
+static uint8_t           s_line_lock  = 0;     /* 1 = 本行确实持着 s_log_mtx */
 
 /* ===================== printf retarget =====================
  * 原来是"字符级"取锁：一个字符只占 87us，锁一放别的任务立刻插进来，
  * 于是日志里出现 "[DIAG] heap free=15664 lock [ESP] TX: AT+CIPSEND=47"
  * 这种半行被插断。现在改成**行级**：一行的第一个字符取锁，'\n' 才放。
- * 代价是持锁时间从 87us 变成一整行（60 字符约 5ms）；互斥量带优先级继承，
- * 高优先级任务不会被低优先级的打印饿死。
- * 取锁超时（50ms）仍然照打：宁可日志交错，也不能把日志丢掉。
+ *
+ * **取锁必须 portMAX_DELAY，不许留超时退路。** 曾经写"超时 50ms 就无锁照打"，
+ * 结果那条退路自己把行状态搞坏：插进来的任务的 '\n' 会清零 s_in_line，
+ * 原持锁任务打下一个字符时以为行已结束，去取自己已持有的非递归互斥量，
+ * 阻塞到超时 —— 一行被拉长到 830ms，而且前缀插在行中间。
+ * 无超时则"只有持锁者在行内"这个不变量成立，s_in_line 等价于持锁者私有。
+ * 低优先级任务持锁时靠互斥量的优先级继承推进，不会饿死高优先级。
+ *
+ * 代价：任何 printf 少了 '\n' 就会把日志永久锁死。已核对全部拼装式行
+ * （main.c 的 CSR/SCAN、lock.c、app_voice.c 的 LD3320）都以 "\r\n" 收尾。
  *
  * 另外每行行首自动插 "[<毫秒>|<任务名>] "，190 处 printf 一处都不用改。
  * 毫秒来自 1000Hz 的 tick；调度器启动前记 0、任务名记 boot。
@@ -31,20 +39,20 @@ static uint8_t           s_in_line    = 0;     /* 1 = 行首前缀已打、本�
 /*------------------------------------------------------
  * fputc - printf 重定向到 USART1（armcc / newlib 都走这里）
  *
- * 行原子 + 行首前缀。放锁前用 xSemaphoreGetMutexHolder 确认锁真在自己手上：
- * 取锁超时的那条退路里锁属于别人，误 give 会把互斥量计数搞坏。
- * 前缀走 Usart1_Raw* 而不是递归调 fputc，否则会自己插自己。
+ * 行原子 + 行首前缀。前缀走 Usart1_Raw* 而不是递归调 fputc，否则会自己插自己。
  * 等的是 TC 而不是 TXE（在 RawPutc 里）：确保字符真的移出去。
  *------------------------------------------------------*/
 int fputc(int ch, FILE *f)
 {
-    uint8_t running = (s_log_mtx != NULL) &&
-                      (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING);
-
     if (!s_in_line)
     {
+        uint8_t running = (s_log_mtx != NULL) &&
+                          (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING);
         if (running)
-            (void)xSemaphoreTake(s_log_mtx, pdMS_TO_TICKS(50));
+        {
+            xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+            s_line_lock = 1;
+        }
 
         Usart1_RawPutc('[');
         Usart1_RawPutDec(running ? (uint32_t)xTaskGetTickCount() : 0u);
@@ -59,9 +67,11 @@ int fputc(int ch, FILE *f)
     if (ch == '\n')
     {
         s_in_line = 0;
-        if (running &&
-            (xSemaphoreGetMutexHolder(s_log_mtx) == xTaskGetCurrentTaskHandle()))
+        if (s_line_lock)
+        {
+            s_line_lock = 0;
             xSemaphoreGive(s_log_mtx);
+        }
     }
     return ch;
 }

@@ -63,7 +63,6 @@
 #define INCLUDE_xTaskGetSchedulerState            1   /* delay_ms 判断"调度器是否已启动" */
 #define INCLUDE_xTaskGetCurrentTaskHandle         1
 #define INCLUDE_xTaskGetIdleTaskHandle            1
-#define INCLUDE_xSemaphoreGetMutexHolder          1   /* fputc 行级日志锁：放锁前确认锁在自己手上 */
 
 /* ---- Cortex-M 专有配置 ---- */
 #ifdef __NVIC_PRIO_BITS

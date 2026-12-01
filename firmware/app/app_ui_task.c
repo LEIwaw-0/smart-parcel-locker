@@ -182,7 +182,7 @@ static void Ui_Voice(const app_evt_t *ev)
                 }
                 else
                 {
-                    printf("[CMD] %d", (int)ev->b);
+                    printf("[CMD] %d\r\n", (int)ev->b);
                 }
                 break;
             }
@@ -244,7 +244,7 @@ static void Ui_Voice(const app_evt_t *ev)
                 }
                 else
                 {
-                    printf("[CMD] %d", (int)ev->b);
+                    printf("[CMD] %d\r\n", (int)ev->b);
                 }
                 break;
             }
