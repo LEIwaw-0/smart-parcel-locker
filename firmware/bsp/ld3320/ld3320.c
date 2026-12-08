@@ -17,6 +17,17 @@
 #include "ld3320.h"
 #include <string.h>
 
+void LD3320_SendLine(const char *s)
+{
+    while (*s)
+    {
+        while (USART_GetFlagStatus(USART2, USART_FLAG_TXE) == RESET) { }
+        USART_SendData(USART2, (uint16_t)(uint8_t)(*s++));
+    }
+    while (USART_GetFlagStatus(USART2, USART_FLAG_TXE) == RESET) { }
+    USART_SendData(USART2, (uint16_t)'\n');
+}
+
 #define LD_LINE_LEN 40
 
 static volatile char    line_buf[LD_LINE_LEN];

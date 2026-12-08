@@ -25,6 +25,7 @@ import random
 import socket
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 import uvicorn
@@ -148,22 +149,41 @@ def locker_is_online():
     return (datetime.datetime.now() - seen).total_seconds() < LOCKER_GRACE_SEC
 
 
-def send_to_locker(line):
-    """向柜机发送一行指令。返回 True=已发送，False=柜机离线。"""
+def send_to_locker(line, wait_sec=30.0):
+    """向柜机发送一行指令。返回 True=已发送，False=柜机离线。
+
+    注意：柜机抓天气时是"借道式"——它会主动掐掉和云端的中继 TCP，
+    去 www.weather.com.cn 抓一次（CIPSTART 最多 10s + 收 15s）再重连回来。
+    这段时间 locker_socket 是 None，但柜机并没有真离线，所以这里**等它重连**
+    再发，而不是直接回 "柜机离线" —— 以前就是这里导致网页投件误报离线。
+
+    等待上限 30 秒（够覆盖最慢的一次天气抓取）；如果已经超过
+    LOCKER_GRACE_SEC 没收到柜机任何上行，才判定真离线、立刻返回。
+    """
     global locker_socket
-    with locker_lock:
-        s = locker_socket
-        if s is None:
-            print("[CLOUD] send FAIL (offline): %s" % line, flush=True)
-            return False
-        try:
-            s.sendall((line + "\n").encode("gbk", errors="ignore"))
-            print("[CLOUD] send OK: %s" % line, flush=True)
-            return True
-        except Exception:
-            locker_socket = None
-            print("[CLOUD] send EXC: %s" % line, flush=True)
-            return False
+    deadline = time.time() + wait_sec
+    waited = False
+    while True:
+        with locker_lock:
+            s = locker_socket
+            if s is not None:
+                try:
+                    s.sendall((line + "\n").encode("gbk", errors="ignore"))
+                    print("[CLOUD] send OK: %s" % line, flush=True)
+                    return True
+                except Exception:
+                    locker_socket = None
+                    print("[CLOUD] send EXC: %s" % line, flush=True)
+        if not locker_is_online():
+            break                      # 真离线：别再傻等
+        if time.time() >= deadline:
+            break
+        if not waited:
+            print("[CLOUD] send WAIT (link busy, e.g. weather fetch): %s" % line, flush=True)
+            waited = True
+        time_sleep(0.2)
+    print("[CLOUD] send FAIL (offline): %s" % line, flush=True)
+    return False
 
 
 def handle_locker_line(line):

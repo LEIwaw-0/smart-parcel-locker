@@ -1,0 +1,13 @@
+# ESP-IDF 生成物
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# 本机私有配置（WiFi 密码 / 讯飞密钥），模板见 main/config.local.example.h
+main/config.local.h
+
+# 编辑器
+.vscode/
+.idea/

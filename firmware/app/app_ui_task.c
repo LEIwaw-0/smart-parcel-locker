@@ -125,6 +125,22 @@ static void Ui_Voice(const app_evt_t *ev)
     case VS_RETRY:
     case VS_CODE:
     case VS_CMD:
+        /* ESP32 语音模块的「确认开柜」：CODE:DDDDDD 到达时，如果当时不在取件键盘页
+         * （比如停在主菜单），旧代码会直接把它丢掉 —— 表现为用户说「确认」之后
+         * 门不开、ESP32 也等不到 OK/FAIL。这里改成：先自动切到取件页、注入 6 位码，
+         * 再走同一个 Kpad_DoPickup()（核对取件码 → 有效才开门 → 回 OK/FAIL）。 */
+        if (ev->a == VS_CODE && s_state != ST_PICKUP_KEYPAD)
+        {
+            /* 语音取件：不在屏幕上画键盘、也不把 6 位码显示出来（那样很突兀），
+             * 只给一行"正在核对取件码"，核对完直接跳结果页。
+             * 回执仍然在核对之后、开门之前发给 ESP32，延迟不受影响。 */
+            StatusBar_Set(SRC_VOICE, 0, "\xD5\xFD\xD4\xDA\xBA\xCB\xB6\xD4\xC8\xA1\xBC\xFE\xC2\xEB");
+            printf("[VOICE][KPAD] voice pickup %s\r\n", ev->text);
+            g_pickup_quiet = 1;      /* 让 ESP32 独占播报 */
+            Kpad_DoPickupByCode(ev->text, 1);
+            g_pickup_quiet = 0;
+            break;
+        }
         if (s_state == ST_PICKUP_KEYPAD)
         {
             switch (ev->a)
@@ -164,7 +180,9 @@ static void Ui_Voice(const app_evt_t *ev)
                 break;
             case VS_CODE:
                 printf("[VOICE][KPAD] confirm %s\r\n", ev->text);
+                g_pickup_quiet = 1;  /* 让 ESP32 独占播报 */
                 Kpad_DoPickup();
+                g_pickup_quiet = 0;
                 break;
             default: /* VS_CMD */
                 if (ev->b == LD_CMD_PASSWORD)

@@ -36,6 +36,10 @@ typedef struct {
 /* 扇区起始处写入魔数,用于检测已擦除/空白扇区。 */
 #define CODEBOX_MAGIC        0xCFB88125UL
 
+/* 演示用固定取件码：整表为空时由 CodeBox_Init 种到 1 号格口，
+ * 免得每回演示都要先走一遍投件。取件成功后会按规则作废。 */
+#define DEMO_CODE            "567874"
+
 /* 从Flash加载取件码表到RAM缓存。如果魔数无效(空白芯片或首次启动),缓存初始化为全空并写入新表到Flash。 */
 void    CodeBox_Init(void);
 

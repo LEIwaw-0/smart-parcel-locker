@@ -27,6 +27,9 @@ uint8_t LD3320_GetChat(uint8_t *code);         /* chat keyword code (0x40+)  */
 uint8_t LD3320_GetChatWake(void);               /* 1 = "xiao zhi" chat wake   */
 uint8_t LD3320_GetRaw(char *out, uint8_t maxlen); /* last raw UART line (debug) */
 
+/* 向 USART2 发一行（ESP32 语音模块用这个通道，回传 OK / FAIL） */
+void LD3320_SendLine(const char *s);
+
 /* command codes emitted by STC11 firmware (legacy CMD:XX protocol) */
 #define LD_CMD_PASSWORD    0x00   /* "xiao ying" password heard   */
 #define LD_CMD_DOOR_OPEN   0x01   /* kai men                      */

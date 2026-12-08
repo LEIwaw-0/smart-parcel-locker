@@ -34,3 +34,10 @@ firmware/driver/wifi_config.h
 *.bak_*
 *.tmp
 ~$*
+
+# ---- 个人材料 / 与本项目无关的本地工具 ----
+# 学校鉴定表等个人扫描件不进公开仓库
+*.pdf
+# DSH 工具链的本地插件与沙箱审计报告（属于开发环境，不是本项目代码）
+dsh-plugins/
+.dsh-acl-reports/

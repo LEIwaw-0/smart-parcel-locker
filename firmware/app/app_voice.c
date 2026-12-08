@@ -26,6 +26,10 @@
 static char     s_last_vcode[7] = {0};
 static uint32_t s_last_vtick    = 0xFFFFFFFFu;
 
+/* 排线自检心跳：=1 时每秒往 USART2 发一行 "HB"，ESP32 侧能收到就说明
+ * PA2 -> ESP32 RX(GPIO18) 这根线是通的。平时保持 0。 */
+#define UART_ALIVE_BEACON  0
+
 /* ---- private state: offline keyword chat table ---- */
 typedef struct { uint8_t code; const char *text; const char *reply; } chat_kw_t;
 static const chat_kw_t s_chat_table[] = {
@@ -73,6 +77,17 @@ void Voice_HandleCode(const char *code6)
     box = CodeBox_PickupByCode(phone6);
     if (box == 0)
         box = CodeBox_PickupByPhone(phone6);
+
+    /* 先回执 ESP32，再做开柜/语音播报——后面两步要 1~2 秒，语音端只等 2~3 秒 */
+    if (box)
+    {
+        sprintf(msg, "OK:%d", box);
+        LD3320_SendLine(msg);
+    }
+    else
+    {
+        LD3320_SendLine("FAIL");
+    }
 
     if (box == 0)
     {
@@ -398,6 +413,17 @@ void Voice_Task(void *arg)
         char    code[7];
         uint8_t didx, dval, ccode;
         int     cmd;
+
+#if UART_ALIVE_BEACON
+        {
+            static uint32_t s_hb_tick;
+            if ((uint32_t)(App_Ms() - s_hb_tick) >= 1000u)
+            {
+                s_hb_tick = App_Ms();
+                LD3320_SendLine("HB");
+            }
+        }
+#endif
 
         ev.kind = EV_VOICE;
         ev.b = 0; ev.c = 0; ev.x = 0; ev.y = 0; ev.text[0] = 0;

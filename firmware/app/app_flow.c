@@ -13,9 +13,13 @@
 #include "codebox.h"
 #include "keypad.h"
 #include "lcd.h"
+#include "ld3320.h"
 #include "syn6288.h"
 #include <stdio.h>
 #include <string.h>
+
+/* 1 = 这次取件由 ESP32 语音触发，ESP32 会自己播报结果，STM32 的 SYN6288 让路 */
+uint8_t g_pickup_quiet = 0;
 
 /*------------------------------------------------------
  * State_Admin - 管理员页的事件处理（目前只有"返回"）
@@ -236,35 +240,72 @@ void Kpad_AnnounceConfirm(void)
  * 失败：s_res_msg="取件码无效" + 语音提示。
  * 两条路径最后都切到取件完成页，让用户看到结果和门状态。
  *------------------------------------------------------*/
-void Kpad_DoPickup(void)
+/* 取件核心：给定 6 位码，核对 → 回执 ESP32 → 开门/提示 → 切结果页。
+ * src: SRC_TOUCH（键盘/触摸流程）或 SRC_VOICE（ESP32 语音流程）
+ * quiet: 1 = 这次由语音触发，ESP32 会自己播报，STM32 的 SYN6288 让路 */
+static void kpad_pickup_by_code(const char code[7], uint8_t src, uint8_t quiet)
 {
-    char code[7];
     uint8_t codeb[CODE_LEN];
     uint8_t box, i;
-    Keypad_GetCode(code);
+
     for (i = 0; i < CODE_LEN; i++) codeb[i] = (uint8_t)code[i];
     box = CodeBox_PickupByCode(codeb);
     s_res_box = box;
     s_res_ok  = (box != 0) ? 1 : 0;
     s_kpad_confirm = 0;
+
+    /* 先回执给 ESP32，再去做 DoOpenBox / SYN6288 语音这些耗时动作——
+     * 实测开门+合成语音要 1~2 秒，放在后面发会让语音端等超时。 */
+    if (box)
+    {
+        char rep[16];
+        sprintf(rep, "OK:%d", box);
+        LD3320_SendLine(rep);
+    }
+    else
+    {
+        LD3320_SendLine("FAIL");
+    }
+
     if (box)
     {
         char msg[24];
-        DoOpenBox(box, SRC_TOUCH, 2);
+        DoOpenBox(box, src, 2);
         sprintf(msg, "pickup OK #%d", box);
-        StatusBar_Set(SRC_TOUCH, box, msg);
-        SYN_FrameInfo(0, (uint8_t *)"[v8][t5][m0]\xC3\xC5\xD2\xD1\xBF\xAA\xC7\xEB\xC8\xA1\xBC\xFE");
+        StatusBar_Set(src, box, msg);
+        if (!quiet)     /* 语音模式下 ESP32 自己播报，别两边同时响 */
+            SYN_FrameInfo(0, (uint8_t *)"[v8][t5][m0]\xC3\xC5\xD2\xD1\xBF\xAA\xC7\xEB\xC8\xA1\xBC\xFE");
         printf("[KPAD] code %s -> box %d opened\r\n", code, box);
     }
     else
     {
         strcpy(s_res_msg, "\xC8\xA1\xBC\xFE\xC2\xEB\xCE\xDE\xD0\xA7");
-        StatusBar_Set(SRC_TOUCH, 0, "\xC8\xA1\xBC\xFE\xC2\xEB\xCE\xDE\xD0\xA7");
-        SYN_FrameInfo(0, (uint8_t *)"[v8][t5][m0]\xCA\xB6\xB1\xF0\xCE\xDE\xD0\xA7");
+        StatusBar_Set(src, 0, "\xC8\xA1\xBC\xFE\xC2\xEB\xCE\xDE\xD0\xA7");
+        if (!quiet)
+            SYN_FrameInfo(0, (uint8_t *)"[v8][t5][m0]\xCA\xB6\xB1\xF0\xCE\xDE\xD0\xA7");
         printf("[KPAD] code %s -> not found\r\n", code);
     }
     s_state = ST_PICKUP_DONE;
     PickupDone_Draw();
+}
+
+void Kpad_DoPickup(void)
+{
+    char code[7];
+    Keypad_GetCode(code);
+    kpad_pickup_by_code(code, SRC_TOUCH, g_pickup_quiet);
+}
+
+/* 语音专用入口：不碰键盘缓冲、不上屏显示那 6 位码，直接核对并进结果页。
+ * （以前是把码注入键盘缓冲再走 Kpad_DoPickup，而键盘页被跳过，
+ *   结果那串数字是画在当前页面上的，看起来像凭空冒出来，很突兀。） */
+void Kpad_DoPickupByCode(const char *code6, uint8_t quiet)
+{
+    char code[7];
+    uint8_t i;
+    for (i = 0; i < 6; i++) code[i] = code6[i];
+    code[6] = 0;
+    kpad_pickup_by_code(code, SRC_VOICE, quiet);
 }
 
 /*------------------------------------------------------

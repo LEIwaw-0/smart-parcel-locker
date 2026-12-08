@@ -106,6 +106,7 @@ static uint8_t legacy_load(void)
 void CodeBox_Init(void)
 {
     uint8_t i;
+    uint8_t dirty = 0;
 
     Storage_Init();
     if (!Storage_Load((uint8_t *)g_table))
@@ -116,6 +117,39 @@ void CodeBox_Init(void)
             memset(g_table, 0, sizeof(g_table));
         Storage_Save((const uint8_t *)g_table);
     }
+
+    /* 清掉 box_id 非法的孤儿记录：云端 SET 指令写进来的条目 box_id=0，
+     * 查询时永远返回 0（取不出来也放不回去），白占一个格口。 */
+    for (i = 0; i < CODEBOX_COUNT; i++)
+    {
+        if (g_table[i].in_use &&
+            (g_table[i].box_id < 1 || g_table[i].box_id > CODEBOX_COUNT))
+        {
+            printf("[CODEBOX] drop orphan slot%u code=%.6s\r\n",
+                   (unsigned)(i + 1), g_table[i].code);
+            memset(&g_table[i], 0, sizeof(g_table[i]));
+            dirty = 1;
+        }
+    }
+
+    /* 演示种子：清完还是全空，就给 1 号格口放一个固定码，
+     * 免得每回演示都要先走一遍投件。取件成功后按规则作废，
+     * 下次上电（表又空了）会重新种上。关掉：CODEBOX_DEMO_SEED 改 0。 */
+#define CODEBOX_DEMO_SEED 1
+#if CODEBOX_DEMO_SEED
+    if (CodeBox_CountUsed() == 0)
+    {
+        g_table[0].box_id = 1;
+        g_table[0].in_use = 1;
+        memset(g_table[0].phone, '0', PHONE_LEN);
+        memcpy(g_table[0].code, DEMO_CODE, CODE_LEN);
+        dirty = 1;
+        printf("[CODEBOX] demo seed: box1 code=" DEMO_CODE "\r\n");
+    }
+#endif
+
+    if (dirty) Storage_Save((const uint8_t *)g_table);
+
     printf("[CODEBOX] Init: %d boxes used\r\n", CodeBox_CountUsed());
     for (i = 0; i < CODEBOX_COUNT; i++)
     {
