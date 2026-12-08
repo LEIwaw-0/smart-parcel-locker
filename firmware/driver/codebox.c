@@ -1,13 +1,13 @@
 /******************************************************
 **  codebox.c - 6-digit pickup code table (Flash-backed)
 **
-**  落盘交给 storage.c（追加式记录层，契约 study/43）。本文件只管码表语义：
+**  落盘交给 storage.c（追加式记录层，记录格式见 storage.h）。本文件只管码表语义：
 **  找空箱、生成码、查码、释放箱。RAM 副本 g_table 仍是唯一查询源。
 **
 **  扇区 S11 @0x080E0000 (128KB)。本板丝印 STM32F407VET6 标称 512KB
 **  (末扇区应为 S7 @0x08060000)，但 2026-11-30 实测 S11 可擦写且 S4-S7
 **  首字全 FFFFFFFF -> 实际可用 Flash 超出标称值；换真 512KB VE 板会静默失效。
-**  证据: study/复盘/2026-11-30_O0-Flash容量测试报告.md
+**  证据: 2026-11-30 的 O0 优化 Flash 容量实测（写入放大与扇区寿命）
 **
 **  Code generation: simple xorshift LFSR seeded from the 6 phone digits
 **  and box_id. Produces 6 ASCII digits. Not cryptographically secure;

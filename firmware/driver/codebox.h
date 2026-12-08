@@ -5,7 +5,7 @@
 **  本板丝印 STM32F407VET6 标称 512KB（末扇区应为 S7 @0x08060000），但
 **  2026-11-30 实测 S11 可擦写、S4-S7 首字全 FFFFFFFF（排除地址别名），
 **  实际可用 Flash 超出标称值。换真正的 512KB VE 板本存储区会静默失效。
-**  证据: study/复盘/2026-11-30_O0-Flash容量测试报告.md
+**  证据: 2026-11-30 的 O0 优化 Flash 容量实测（写入放大与扇区寿命）
 **  Each entry maps a locker box to a phone tail + pickup code.
 **
 **  Layout at 0x080E0000:

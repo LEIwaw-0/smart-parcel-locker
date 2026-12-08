@@ -41,3 +41,8 @@ firmware/driver/wifi_config.h
 # DSH 工具链的本地插件与沙箱审计报告（属于开发环境，不是本项目代码）
 dsh-plugins/
 .dsh-acl-reports/
+
+# ---- 内部学习笔记 / 交接文档 ----
+# 求职资料、面试题库、交接单、踩坑复盘已移到本地 ../study-notes（另有私有仓库备份），
+# 公开仓库只保留工程代码和面向外部的 README。
+study/
