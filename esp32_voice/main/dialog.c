@@ -271,8 +271,9 @@ static bool is_wake_word(const char *text)
 }
 
 /* 取件开柜：发 CODE:xxxxxx 给 STM32，等回传，按结果播报。
- * 等待放到 3.5 秒：STM32 收到码后要先画取件页、查表、开门、发 SYN6288 语音，
- * 实测回执要 1.8 秒左右才回来（原生 1.5 秒窗口必超时）。 */
+ * 等待窗口 3.5 秒：STM32 回执现在约 0.66 秒（历史上它先画整页取件键盘、开门、
+ * 再发 SYN6288 语音，实测要 1.83 秒；已改成"核对完立刻回执"）。留 3.5 秒是给
+ * 冷启动/总线抖动留余量，不必再收紧。 */
 static void pickup_confirm_and_send(void)
 {
     char cmd[16];
